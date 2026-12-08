@@ -1,0 +1,39 @@
+{
+  "cooldown_minutes": 240,
+  "rules": [
+    {
+      "id": "nvda-rsi-low",
+      "symbol": "NVDA",
+      "interval": "1d",
+      "condition": "rsi_below",
+      "threshold": 35,
+      "note": "NVDA pullback oversold watch",
+      "enabled": true
+    },
+    {
+      "id": "spy-supertrend-bear",
+      "symbol": "SPY",
+      "interval": "1d",
+      "condition": "supertrend_bear",
+      "note": "SPY daily SuperTrend bearish warning",
+      "enabled": true
+    },
+    {
+      "id": "qqq-bb-squeeze",
+      "symbol": "QQQ",
+      "interval": "1d",
+      "condition": "bb_squeeze",
+      "note": "QQQ volatility squeeze breakout watch",
+      "enabled": true
+    },
+    {
+      "id": "aapl-vol-spike",
+      "symbol": "AAPL",
+      "interval": "1d",
+      "condition": "vol_ratio_above",
+      "threshold": 1.8,
+      "note": "AAPL unusual volume spike",
+      "enabled": true
+    }
+  ]
+}

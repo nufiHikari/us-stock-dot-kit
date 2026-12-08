@@ -1,0 +1,768 @@
+from contextlib import aclosing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+from dotenv import dotenv_values
+from fastapi.testclient import TestClient
+import httpx
+import pandas as pd
+
+from tvdot import chat_store, local_agents
+
+# Import the app without loading the workspace's real configuration.
+with patch("dotenv.load_dotenv"):
+    from tvdot import web_server
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_path_search_and_discovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binaries = {}
+            for provider, name in (("antigravity", "agy"), ("codex", "codex")):
+                path = Path(directory, name)
+                path.touch(mode=0o700)
+                binaries[provider] = {"available": True, "path": str(path)}
+            with patch.dict(os.environ, {"PATH": directory}):
+                self.assertEqual(local_agents.detect_all_local_agents(), binaries)
+                self.assertEqual(
+                    local_agents.detect_agent_binary("antigravity", "/no/such/agy"),
+                    binaries["antigravity"]["path"],
+                )
+
+    def test_antigravity_embedded_effort_detection(self):
+        for model in ("claude-opus-5-5-medium", "gemini-4-neon-high", "  GPT-X-XHIGH "):
+            self.assertTrue(local_agents.antigravity_model_has_embedded_effort(model), model)
+        for model in ("", "gemini-pro-orchestrator-neon", "gpt-6.2-sol", "default"):
+            self.assertFalse(local_agents.antigravity_model_has_embedded_effort(model), model)
+
+    def test_custom_path_precedes_path_search_and_expands_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "my cli")
+            path.touch(mode=0o700)
+            with patch.dict(os.environ, {"HOME": directory}), patch.object(local_agents.shutil, "which") as which:
+                self.assertEqual(local_agents.detect_agent_binary("codex", "~/my cli"), str(path))
+                which.assert_not_called()
+
+    def test_missing_or_non_executable_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "not-executable")
+            path.touch(mode=0o600)
+            self.assertEqual(local_agents._executable_path(path), "")
+            with (
+                patch.object(local_agents, "_executable_path", return_value=""),
+                patch.object(local_agents.shutil, "which", return_value=None),
+            ):
+                self.assertEqual(local_agents.detect_agent_binary("antigravity", str(path)), "")
+        self.assertEqual(local_agents.detect_agent_binary("unknown"), "")
+
+    def test_codex_homebrew_versions_are_numeric_and_descending(self):
+        versions = [Path("1.2.9"), Path("1.10.0"), Path("1.3.0")]
+        expected = str(versions[1] / "libexec" / local_agents._CODEX_ACP_BIN)
+        with (
+            patch.object(local_agents.shutil, "which", return_value=None),
+            patch.object(Path, "glob", return_value=versions),
+            patch.object(local_agents, "_executable_path", side_effect=lambda path: str(path) if "libexec" in path else ""),
+        ):
+            self.assertEqual(local_agents.detect_agent_binary("codex"), expected)
+
+    def test_parse_antigravity_models_output(self):
+        raw = (
+            "\r\x1b[2K⠋ Fetching available models...\n"
+            "\n"
+            "  \x1b[36mgemini-4-neon-high\x1b[0m   Gemini 4 Neon (High)\n"
+            "gemini-4-neon-high   Gemini 4 Neon (High)\n"
+            "gemini-pro-orchestrator-neon   Gemini Pro Orchestrator\n"
+            "claude-opus-5-5-medium\n"
+            "--- invalid line\n"
+        )
+        parsed = local_agents.parse_antigravity_models_output(raw)
+        self.assertEqual(
+            [m["id"] for m in parsed],
+            ["gemini-4-neon-high", "gemini-pro-orchestrator-neon", "claude-opus-5-5-medium"],
+        )
+        self.assertEqual(parsed[0]["label"], "Gemini 4 Neon (High)")
+        self.assertEqual(parsed[2]["label"], "claude-opus-5-5-medium")
+        for model in parsed:
+            with self.subTest(model=model["id"]):
+                self.assertIs(model["supports_effort"], False)
+                self.assertEqual(model["efforts"], [])
+
+    def test_discover_codex_models_filters_hidden_and_keeps_config_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / "config.toml").write_text('model = "gpt-6.2-custom"\n', encoding="utf-8")
+            cache = {
+                "models": [
+                    {
+                        "slug": "gpt-6.2-sol",
+                        "display_name": "GPT-6.2-Sol",
+                        "description": "Fast model",
+                        "visibility": "list",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "medium"},
+                            {"effort": "xhigh"},
+                        ],
+                    },
+                    {
+                        "slug": "gpt-hidden",
+                        "display_name": "Hidden Model",
+                        "visibility": "hide",
+                    },
+                ]
+            }
+            (home / "models_cache.json").write_text(json.dumps(cache), encoding="utf-8")
+            models, default_model, error = local_agents.discover_codex_models(codex_home=home)
+            self.assertEqual(error, "")
+            self.assertEqual(default_model, "gpt-6.2-custom")
+            self.assertEqual([m["id"] for m in models], ["gpt-6.2-custom", "gpt-6.2-sol"])
+            self.assertEqual(models[0]["description"], "来自 ~/.codex/config.toml")
+            self.assertEqual(models[1]["efforts"], ["low", "medium", "xhigh"])
+            self.assertTrue(models[0]["supports_effort"])
+            self.assertTrue(models[1]["supports_effort"])
+
+
+class ParserTests(unittest.TestCase):
+    def test_antigravity_deltas_and_result_fallback(self):
+        delta = '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"你好","state":"ACTIVE"}}'
+        result = '{"event":"result","result":{"status":"SUCCESS","response":"你好"}}'
+        self.assertEqual(local_agents.parse_antigravity_line(delta), "你好")
+        self.assertEqual(local_agents.parse_antigravity_line(result), "你好")
+        self.assertEqual(local_agents.parse_antigravity_line(result, had_delta=True), "")
+
+    def test_antigravity_failed_result_and_noise(self):
+        with self.assertRaisesRegex(RuntimeError, "FAILURE.*login required"):
+            local_agents.parse_antigravity_line(
+                '{"event":"result","result":{"status":"FAILURE","error":{"message":"login required"}}}'
+            )
+        for line in ("warning: ignoring plugin", "null", '{"event":"init"}'):
+            self.assertEqual(local_agents.parse_antigravity_line(line), "")
+
+    def test_codex_completion_and_deltas_without_duplication(self):
+        completed = '{"type":"item.completed","item":{"type":"agent_message","id":"m","text":"你好"}}'
+        self.assertEqual(local_agents.parse_codex_line(completed), "你好")
+        state = {}
+        delta = '{"type":"item.delta","item":{"type":"agent_message","id":"m"},"delta":{"text":"你"}}'
+        updated = '{"type":"item.updated","item":{"type":"agent_message","id":"m","text":"你好"}}'
+        self.assertEqual(local_agents.parse_codex_line(delta, streamed_text=state), "你")
+        self.assertEqual(local_agents.parse_codex_line(updated, streamed_text=state), "好")
+        self.assertEqual(local_agents.parse_codex_line(completed, streamed_text=state), "")
+        self.assertEqual(local_agents.parse_codex_line(delta, streamed_text=state), "你")
+        self.assertEqual(local_agents.parse_codex_line(completed, streamed_text=state), "好")
+
+    def test_codex_error_and_noise(self):
+        for line in (
+            '{"type":"error","message":"login needed"}',
+            '{"type":"turn.failed","error":{"message":"login needed"}}',
+        ):
+            with self.subTest(line=line), self.assertRaisesRegex(RuntimeError, "login needed"):
+                local_agents.parse_codex_line(line)
+        for line in ("warning from codex", "[]", '{"type":"item.updated","item":{"type":"reasoning","text":"skip"}}'):
+            self.assertEqual(local_agents.parse_codex_line(line), "")
+
+    def test_prompt_includes_history_question_and_restrictions(self):
+        prompt = local_agents.build_agent_prompt("系统内容", [
+            {"role": "user", "content": "早先的问题"},
+            {"role": "assistant", "content": "早先的回答"},
+            {"role": "user", "content": "当前问题"},
+        ])
+        for text in ("系统内容", "中文分析", "禁止修改项目文件", "不要执行无关本地命令", "助手：早先的回答"):
+            self.assertIn(text, prompt)
+        self.assertTrue(prompt.endswith("当前问题"))
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_command_lines_and_codex_image(self):
+        calls = []
+
+        async def process(args, **kwargs):
+            calls.append((args, kwargs))
+            if args[0] == "agy":
+                yield b'{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'
+            else:
+                yield b'{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}'
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(local_agents, "_stream_process", process):
+            image = Path(directory, "chart.png")
+            image.touch()
+            self.assertEqual([chunk async for chunk in local_agents.stream_antigravity(
+                "agy", "行情", cwd=directory, model="auto", effort="xhigh"
+            )], ["OK"])
+            self.assertEqual([chunk async for chunk in local_agents.stream_codex(
+                "codex", "行情", cwd=directory, model="my-model", effort="xhigh", image_path=image
+            )], ["OK"])
+        self.assertEqual(calls[0][0], [
+            "agy", "-p", "行情", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands",
+        ])
+        self.assertEqual(calls[1][0], [
+            "codex", "exec", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+            "-C", directory, "-s", "read-only", "-c", 'approval_policy="never"', "-m", "my-model",
+            "-c", 'model_reasoning_effort="xhigh"', "-i", str(image), "-",
+        ])
+        self.assertEqual(calls[1][1]["stdin_prompt"], "行情")
+
+    async def test_antigravity_omits_effort_for_all_models(self):
+        calls = []
+
+        async def process(args, **kwargs):
+            calls.append(args)
+            yield b'{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(local_agents, "_stream_process", process):
+            for model in ("", "claude-opus-5-5-medium", "gemini-pro-orchestrator-neon"):
+                for effort in ("", "low", "medium", "high", "xhigh", "max", "unsupported"):
+                    with self.subTest(model=model, effort=effort):
+                        self.assertEqual([chunk async for chunk in local_agents.stream_antigravity(
+                            "agy", "行情", cwd=directory, model=model, effort=effort
+                        )], ["OK"])
+                        args = calls[-1]
+                        self.assertNotIn("--effort", args)
+                        if model:
+                            self.assertEqual(args[-2:], ["--model", model])
+                        else:
+                            self.assertNotIn("--model", args)
+
+    async def test_local_antigravity_connection_omits_effort(self):
+        async def process(args, **kwargs):
+            self.assertNotIn("--effort", args)
+            yield b'{"event":"result","result":{"status":"SUCCESS","response":"OK"}}'
+
+        with (
+            patch.object(local_agents, "_stream_process", process),
+            patch.object(local_agents, "stream_antigravity", wraps=local_agents.stream_antigravity) as stream,
+        ):
+            for model in ("", "claude-opus-5-5-medium", "gemini-pro-orchestrator-neon"):
+                with self.subTest(model=model):
+                    result = await local_agents.test_local_agent("antigravity", "/fake/agy", cwd="/tmp", model=model)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(stream.call_args.kwargs.get("effort", ""), "")
+
+    async def test_subprocess_handles_large_lines_stderr_and_utf8_stdin(self):
+        script = (
+            "import os, sys\n"
+            "sys.stderr.write('e' * 100000)\n"
+            "print('i' * 130000)\n"
+            "print(sys.stdin.read())\n"
+            "print(os.environ['PATH'])\n"
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PATH": "/bin"}):
+            chunks = [line async for line in local_agents._stream_process(
+                [sys.executable, "-c", script], name="Fake", cwd=directory, timeout=5, stdin_prompt="中文"
+            )]
+        self.assertEqual(len(chunks[0]), 130001)
+        self.assertEqual(chunks[1].decode().strip(), "中文")
+        for directory in ("/bin", *local_agents._CLI_PATH_DIRS):
+            self.assertIn(os.path.expanduser(directory), chunks[2].decode().strip().split(os.pathsep))
+
+    async def test_subprocess_reaped_on_close_and_timeout(self):
+        script = "import os, time; print(os.getpid(), flush=True); time.sleep(30)"
+        with tempfile.TemporaryDirectory() as directory:
+            for timeout in (5, 0.5):
+                with self.subTest(timeout=timeout):
+                    async with aclosing(local_agents._stream_process(
+                        [sys.executable, "-c", script], name="Fake", cwd=directory, timeout=timeout
+                    )) as chunks:
+                        pid = int(await anext(chunks))
+                        if timeout < 1:
+                            with self.assertRaisesRegex(RuntimeError, "调用超时"):
+                                await anext(chunks)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    async def test_local_connection_uses_short_prompt_and_low_effort(self):
+        async def reply(binary, prompt, **options):
+            self.assertEqual(binary, "/fake/codex")
+            self.assertIn("ONLY the word: OK", prompt)
+            self.assertEqual(options, {"cwd": "/tmp", "model": "", "effort": "low", "timeout": 45})
+            yield "OK"
+
+        with patch.object(local_agents, "stream_codex", reply):
+            result = await local_agents.test_local_agent("codex", "/fake/codex", cwd="/tmp")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["reply"], "OK")
+        self.assertIn("latency_ms", result)
+        self.assertFalse((await local_agents.test_local_agent("codex", "", cwd="/tmp"))["ok"])
+
+    async def test_client_disconnect_closes_stream_and_reaps_subprocess(self):
+        script = "import os, time; print(os.getpid(), flush=True); time.sleep(30)"
+        with tempfile.TemporaryDirectory() as directory:
+            pids = []
+
+            async def body():
+                async with aclosing(local_agents._stream_process(
+                    [sys.executable, "-c", script], name="Fake", cwd=directory, timeout=5
+                )) as chunks:
+                    async for line in chunks:
+                        pids.append(int(line))
+                        yield line
+
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    raise OSError("client disconnected")
+
+            response = web_server._AgentStreamingResponse(body())
+            with self.assertRaisesRegex(OSError, "client disconnected"):
+                await response.stream_response(send)
+            self.assertEqual(len(pids), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pids[0], 0)
+
+    async def test_list_local_agent_models_cache_and_refresh(self):
+        local_agents._MODEL_CACHE.clear()
+        self.addCleanup(local_agents._MODEL_CACHE.clear)
+        sample = [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "description": "", "efforts": ["high"]}]
+        discover = AsyncMock(return_value=(sample, ""))
+        with (
+            patch.object(local_agents, "detect_agent_binary", return_value="/fake/agy"),
+            patch.object(local_agents, "discover_antigravity_models", discover),
+        ):
+            first = await local_agents.list_local_agent_models("antigravity")
+            second = await local_agents.list_local_agent_models("antigravity")
+            third = await local_agents.list_local_agent_models("antigravity", refresh=True)
+        self.assertFalse(first["cached"])
+        self.assertTrue(second["cached"])
+        self.assertFalse(third["cached"])
+        self.assertEqual(first["models"], sample)
+        self.assertEqual(discover.await_count, 2)
+
+
+class ChatStoreTests(unittest.TestCase):
+    def test_us_trading_date_weekday_and_weekend_fallback(self):
+        weekday = chat_store.get_current_us_trading_date(
+            datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual(weekday["trading_date"], "2026-12-09")
+        self.assertEqual(weekday["et_time"], "2026-12-09 10:00 ET")
+        self.assertEqual(weekday["weekday_zh"], "周三")
+        self.assertFalse(weekday["is_weekend_fallback"])
+
+        saturday = chat_store.get_current_us_trading_date(
+            datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual(saturday["trading_date"], "2026-12-11")
+        self.assertEqual(saturday["et_time"], "2026-12-12 10:00 ET")
+        self.assertEqual(saturday["weekday_zh"], "周五")
+        self.assertTrue(saturday["is_weekend_fallback"])
+
+        sunday = chat_store.get_current_us_trading_date(
+            datetime(2026, 12, 13, 15, 0, tzinfo=timezone.utc)
+        )
+        self.assertEqual(sunday["trading_date"], "2026-12-11")
+        self.assertTrue(sunday["is_weekend_fallback"])
+
+        # Beijing early morning next day is still the prior US afternoon.
+        beijing = chat_store.get_current_us_trading_date(
+            datetime(2026, 12, 8, 1, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        )
+        self.assertEqual(beijing["trading_date"], "2026-12-07")
+        self.assertEqual(beijing["et_time"], "2026-12-07 12:00 ET")
+        self.assertFalse(beijing["is_weekend_fallback"])
+
+    def test_normalize_trading_date_validation(self):
+        self.assertEqual(chat_store.normalize_trading_date("2026-12-07"), "2026-12-07")
+        self.assertEqual(
+            chat_store.normalize_trading_date(""),
+            chat_store.get_current_us_trading_date()["trading_date"],
+        )
+        for bad in ("2026-13-01", "2026-12-32", "2026/12/07", "not-a-date", "2026-1-1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                chat_store.normalize_trading_date(bad)
+
+    def test_multi_date_persistence_listing_and_clear(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store_path = Path(directory, "copilot_sessions.json")
+            chat_store.append_turn(
+                store_path,
+                "2026-12-07",
+                user_content="AAPL 问题",
+                assistant_content="AAPL 回答",
+                steps=["拉取行情"],
+                symbol="nvda",
+                interval="1D",
+            )
+            chat_store.append_turn(
+                store_path,
+                "2026-12-04",
+                user_content="TSLA 问题",
+                assistant_content="TSLA 回答",
+                symbol="TSLA",
+            )
+
+            day1 = chat_store.get_session(store_path, "2026-12-07")
+            day2 = chat_store.get_session(store_path, "2026-12-04")
+            self.assertEqual([m["role"] for m in day1["messages"]], ["user", "assistant"])
+            self.assertEqual(day1["messages"][0]["content"], "AAPL 问题")
+            self.assertEqual(day1["messages"][1]["content"], "AAPL 回答")
+            self.assertEqual(day1["messages"][1]["steps"], ["拉取行情"])
+            self.assertEqual(day1["symbols"], ["NVDA"])
+            self.assertEqual(day1["messages"][0]["interval"], "1d")
+            self.assertEqual(len(day2["messages"]), 2)
+            self.assertEqual(day2["symbols"], ["TSLA"])
+            self.assertEqual(chat_store.get_session(store_path, "2026-12-01")["messages"], [])
+
+            listing = chat_store.list_sessions(store_path)
+            dates = [s["trading_date"] for s in listing["sessions"]]
+            self.assertEqual(dates[0], listing["current_trading_date"])
+            self.assertIn("2026-12-07", dates)
+            self.assertIn("2026-12-04", dates)
+            summary = next(s for s in listing["sessions"] if s["trading_date"] == "2026-12-07")
+            self.assertEqual(summary["message_count"], 2)
+            self.assertEqual(summary["symbols"], ["NVDA"])
+            self.assertEqual(summary["preview"], "AAPL 回答")
+            self.assertEqual(summary["is_current"], "2026-12-07" == listing["current_trading_date"])
+
+            self.assertTrue(chat_store.clear_session(store_path, "2026-12-07"))
+            self.assertFalse(chat_store.clear_session(store_path, "2026-12-07"))
+            self.assertEqual(chat_store.get_session(store_path, "2026-12-07")["messages"], [])
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.env_path = directory / ".env"
+        self.data_config = (
+            b"# Market config\r\nDATA_SOURCE=alpaca\r\n"
+            b"ALPACA_API_KEY=example\r\nALPACA_API_SECRET=example-secret # keep\r\nALPACA_DATA_FEED=iex\r\n"
+        )
+        self.env_path.write_bytes(self.data_config)
+        self.binary = directory / "local cli # one"
+        self.binary.touch(mode=0o700)
+        self.chat_sessions_path = directory / "copilot_sessions.json"
+        self.enterContext(patch.object(web_server, "ENV_PATH", self.env_path))
+        self.enterContext(patch.object(web_server, "CHAT_SESSIONS_PATH", self.chat_sessions_path))
+        self.enterContext(patch.dict(os.environ, clear=True))
+        self.enterContext(patch.object(local_agents.shutil, "which", side_effect=self._which))
+        self.client = TestClient(web_server.app)
+        self.addCleanup(self.client.close)
+
+    def _which(self, name):
+        return str(self.binary) if name in {"agy", "codex"} else None
+
+    def test_web_ui_cache_headers_and_asset_versions(self):
+        index = self.client.get("/")
+        self.assertEqual(index.status_code, 200)
+        self.assertIn("no-store", index.headers["cache-control"])
+        for filename in ("app.js", "styles.css"):
+            with self.subTest(filename=filename):
+                version = (web_server.WEB_UI_DIR / filename).stat().st_mtime_ns
+                url = f"/static/{filename}?v={version}"
+                self.assertIn(f'"{url}"', index.text)
+                asset = self.client.get(url)
+                self.assertEqual(asset.status_code, 200)
+                self.assertEqual(asset.headers["cache-control"], "no-cache")
+        self.assertNotIn("cache-control", self.client.get("/api/health").headers)
+
+    def test_get_post_switch_local_providers_and_clear(self):
+        initial = self.client.get("/api/llm/config").json()
+        self.assertFalse(initial["ready"])
+        self.assertEqual(initial["display_label"], "deterministic (离线)")
+        self.assertEqual(initial["effort"], "medium")
+        self.assertFalse(initial["attach_chart"])
+        for provider, model, label in (
+            ("antigravity", "", "Antigravity (CLI)"),
+            ("codex", "", "Codex (CLI · high)"),
+            ("codex", "my-model", "Codex · my-model (high)"),
+        ):
+            with self.subTest(provider=provider, model=model):
+                response = self.client.post("/api/llm/config", json={
+                    "provider": provider, "cli_path": str(self.binary), "model": model,
+                    "effort": "high", "attach_chart": provider == "codex",
+                })
+                self.assertEqual(response.status_code, 200)
+                cfg = response.json()
+                self.assertEqual(cfg, self.client.get("/api/llm/config").json())
+                self.assertTrue(cfg["ready"])
+                self.assertTrue(cfg["cli_available"])
+                self.assertTrue(cfg["is_local_agent"])
+                self.assertFalse(cfg["api_key_configured"])
+                self.assertNotIn("api_key", cfg)
+                self.assertEqual(cfg["display_label"], label)
+                self.assertEqual(cfg["model"], model)
+                self.assertEqual(cfg["cli_path"], str(self.binary))
+                self.assertEqual(cfg["resolved_cli_path"], str(self.binary))
+                self.assertEqual(cfg["detected_agents"][provider], {"available": True, "path": str(self.binary)})
+                expected_effort = "high" if provider == "codex" else ""
+                self.assertEqual(cfg["effort"], expected_effort)
+                self.assertEqual(dotenv_values(self.env_path)["LLM_EFFORT"], expected_effort)
+                self.assertEqual(os.environ["LLM_EFFORT"], expected_effort)
+                self.assertEqual(cfg["attach_chart"], provider == "codex")
+                self.assertEqual(dotenv_values(self.env_path)["LLM_CLI_PATH"], str(self.binary))
+                self.assertEqual(os.environ["LLM_ATTACH_CHART"], str(provider == "codex").lower())
+        os.environ["LLM_API_KEY"] = "previous-key"
+        cfg = self.client.post("/api/llm/config", json={"provider": "codex", "clear_api_key": True}).json()
+        self.assertEqual(cfg["provider"], "openai")
+        self.assertFalse(cfg["ready"])
+        self.assertFalse(cfg["api_key_configured"])
+        self.assertEqual(dotenv_values(self.env_path)["LLM_API_KEY"], "")
+        self.assertTrue(self.env_path.read_bytes().startswith(self.data_config))
+
+    def test_codex_badge_without_effort(self):
+        cfg = {"provider": "codex", "cli_available": True}
+        self.assertEqual(web_server._format_model_badge({**cfg, "model": ""}), "Codex (CLI)")
+        self.assertEqual(
+            web_server._format_model_badge({**cfg, "model": "my-model", "effort": ""}),
+            "Codex · my-model",
+        )
+
+    def test_readiness_requires_binary_even_with_saved_key(self):
+        with (
+            patch.object(web_server, "detect_agent_binary", return_value=""),
+            patch.dict(os.environ, {"LLM_PROVIDER": "codex", "LLM_API_KEY": "previous-key"}),
+        ):
+            cfg = self.client.get("/api/llm/config").json()
+        self.assertTrue(cfg["api_key_configured"])
+        self.assertFalse(cfg["ready"])
+        self.assertFalse(cfg["cli_available"])
+
+    def test_multiline_llm_config_cannot_overwrite_data_settings(self):
+        response = self.client.post("/api/llm/config", json={"model": "custom\nDATA_SOURCE=yfinance"})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.env_path.read_bytes(), self.data_config)
+
+    def test_unsaved_local_form_connection_test(self):
+        result = {"ok": True, "provider": "codex", "binary": str(self.binary),
+                  "model": "unsaved", "reply": "OK", "latency_ms": 123}
+        with patch.object(web_server, "test_local_agent", AsyncMock(return_value=result)) as cli_test:
+            response = self.client.post("/api/llm/test", json={"provider": "codex", "model": "unsaved"})
+        self.assertEqual(response.json(), {**result, "error": ""})
+        cli_test.assert_awaited_once_with("codex", str(self.binary), cwd=web_server.PROJECT_ROOT, model="unsaved")
+        self.assertEqual(self.env_path.read_bytes(), self.data_config)
+        self.assertNotIn("LLM_PROVIDER", os.environ)
+
+    def test_http_connection_uses_unsaved_model_and_requires_key(self):
+        self.assertFalse(self.client.post("/api/llm/test", json={"provider": "gemini"}).json()["ok"])
+        real_client = httpx.AsyncClient
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.url.path == "/v1/messages":
+                return httpx.Response(200, json={"content": [{"type": "text", "text": "OK"}]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+        def client(*args, **kwargs):
+            return real_client(*args, **kwargs, transport=httpx.MockTransport(respond))
+
+        with patch.object(web_server.httpx, "AsyncClient", side_effect=client):
+            for provider in ("openai", "anthropic"):
+                with self.subTest(provider=provider):
+                    response = self.client.post("/api/llm/test", json={
+                        "provider": provider, "model": "unsaved", "api_key": "test-key",
+                    })
+                    self.assertTrue(response.json()["ok"])
+                    self.assertEqual(response.json()["reply"], "OK")
+        for request in requests:
+            body = json.loads(request.content)
+            self.assertEqual(body["model"], "unsaved")
+            self.assertEqual(body["max_tokens"], 16)
+            self.assertFalse(body["stream"])
+        self.assertEqual(requests[0].headers["authorization"], "Bearer test-key")
+        self.assertEqual(requests[1].headers["x-api-key"], "test-key")
+        self.assertEqual(self.env_path.read_bytes(), self.data_config)
+
+    def test_chat_sse_for_both_local_agents_and_codex_chart(self):
+        for provider, cli_label in (("antigravity", "Antigravity CLI (agy)"), ("codex", "Codex CLI (codex)")):
+            with self.subTest(provider=provider):
+                calls = []
+
+                async def stream(binary, prompt, **options):
+                    calls.append((binary, prompt, options))
+                    yield "第一段"
+                    yield "第二段"
+
+                chart_path = str(self.binary.parent / "chart.png")
+                context = {"price_action": {"pdh": 100, "vrvp": {"poc": 98}}, "scenario": {"target": 105}}
+                with (
+                    patch.dict(os.environ, {"LLM_PROVIDER": provider, "LLM_ATTACH_CHART": "1", "LLM_EFFORT": "high"}),
+                    patch.object(web_server, "analyze_symbol", side_effect=[{}, {"chart_path": chart_path}]) as analyze,
+                    patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+                    patch.object(web_server, "_agent_price_context", return_value=context) as price_context,
+                    patch.object(web_server, f"stream_{provider}", stream),
+                ):
+                    response = self.client.post("/api/agent/chat", json={
+                        "message": "当前怎么看？", "symbol": "NVDA", "period": "30d", "interval": "15m",
+                        "history": [{"role": "assistant", "content": "前次分析"}],
+                    })
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("text/event-stream", response.headers["content-type"])
+                self.assertIn(cli_label, response.text)
+                self.assertIn('event: delta\ndata: {"text": "第一段"}', response.text)
+                self.assertIn('event: delta\ndata: {"text": "第二段"}', response.text)
+                self.assertIn("event: done", response.text)
+                self.assertIn('"trading_date":', response.text)
+                price_context.assert_called_once_with("NVDA", "30d", "15m")
+                binary, prompt, options = calls[0]
+                self.assertEqual(binary, str(self.binary))
+                for item in ("前次分析", '"price_action"', '"vrvp"', '"scenario"', "30d, 15m"):
+                    self.assertIn(item, prompt)
+                self.assertEqual(options["effort"], "high" if provider == "codex" else "")
+                if provider == "codex":
+                    self.assertEqual(options["image_path"], chart_path)
+                    self.assertEqual(analyze.call_args.kwargs, {"render_chart": True, "output_dir": web_server.OUTPUTS_DIR})
+                else:
+                    analyze.assert_called_once()
+                    self.assertNotIn("image_path", options)
+
+    def test_chart_and_context_errors_do_not_prevent_cli_or_rule_fallback(self):
+        calls = []
+
+        async def failing_stream(binary, prompt, **options):
+            calls.append(options)
+            if binary:
+                raise RuntimeError("login required")
+            yield ""
+
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "codex", "LLM_ATTACH_CHART": "true"}),
+            patch.object(web_server, "analyze_symbol", side_effect=[{}, ValueError("chart unavailable")]),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", side_effect=ValueError("no data")),
+            patch.object(web_server, "stream_codex", failing_stream),
+        ):
+            response = self.client.post("/api/agent/chat", json={"message": "怎么看？"})
+        self.assertIn("K 线图生成失败", response.text)
+        self.assertIn("已自动降级", response.text)
+        self.assertIn("规则报告", response.text)
+        self.assertIn("login required", response.text)
+        self.assertIsNone(calls[0]["image_path"])
+
+    def test_price_context_has_vrvp_supply_demand_and_scenario(self):
+        df = pd.DataFrame({
+            "Open": [100 + i / 10 for i in range(60)],
+            "High": [101 + i / 10 for i in range(60)],
+            "Low": [99 + i / 10 for i in range(60)],
+            "Close": [100.5 + i / 10 for i in range(60)],
+            "Volume": [1000 + i for i in range(60)],
+        }, index=pd.date_range("2025-01-01", periods=60, freq="15min"))
+        with patch.object(web_server, "fetch_ohlcv", return_value=df) as fetch:
+            context = web_server._agent_price_context("NVDA", "30d", "15m")
+        fetch.assert_called_once_with("NVDA", period="30d", interval="15m")
+        pa = context["price_action"]
+        self.assertAlmostEqual(pa["pdh"], df.iloc[-2]["High"])
+        self.assertAlmostEqual(pa["pdl"], df.iloc[-2]["Low"])
+        self.assertIn("supply_zone", pa)
+        self.assertIn("demand_zone", pa)
+        self.assertEqual(sum(pa["vrvp"]["volume_by_price_bin"]), df["Volume"].sum())
+        self.assertIn("target", context["scenario"])
+
+    def test_api_llm_models_endpoint(self):
+        agy_payload = {
+            "provider": "antigravity",
+            "available": True,
+            "binary": str(self.binary),
+            "default_model": "",
+            "models": [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "description": "", "efforts": ["high"]}],
+            "source": "agy models",
+            "cached": False,
+            "error": "",
+        }
+        codex_payload = {
+            "provider": "codex",
+            "available": True,
+            "binary": str(self.binary),
+            "default_model": "gpt-6.2-sol",
+            "models": [{"id": "gpt-6.2-sol", "label": "GPT-6.2-Sol", "description": "", "efforts": ["low", "medium", "xhigh"]}],
+            "source": "codex models_cache.json",
+            "cached": False,
+            "error": "",
+        }
+        with patch.object(web_server, "list_local_agent_models", AsyncMock(side_effect=[agy_payload, codex_payload])) as mock_list:
+            agy_resp = self.client.get("/api/llm/models", params={"provider": "antigravity"})
+            codex_resp = self.client.get("/api/llm/models", params={"provider": "codex", "refresh": "true"})
+        self.assertEqual(agy_resp.status_code, 200)
+        self.assertEqual(agy_resp.json(), agy_payload)
+        self.assertEqual(codex_resp.status_code, 200)
+        self.assertEqual(codex_resp.json(), codex_payload)
+        mock_list.assert_any_await("antigravity", "", refresh=False)
+        mock_list.assert_any_await("codex", "", refresh=True)
+
+        openai_resp = self.client.get("/api/llm/models", params={"provider": "openai"})
+        self.assertEqual(openai_resp.status_code, 200)
+        self.assertEqual(openai_resp.json()["source"], "static")
+        self.assertEqual(openai_resp.json()["default_model"], "gpt-4o-mini")
+        self.assertEqual(openai_resp.json()["models"], [])
+
+    def test_agent_sessions_endpoints_and_date_validation(self):
+        listed = self.client.get("/api/agent/sessions")
+        self.assertEqual(listed.status_code, 200)
+        body = listed.json()
+        self.assertIn("current_trading_date", body)
+        self.assertIn("et_time", body)
+        self.assertIsInstance(body["sessions"], list)
+        self.assertEqual(body["sessions"][0]["trading_date"], body["current_trading_date"])
+        self.assertTrue(body["sessions"][0]["is_current"])
+
+        detail = self.client.get("/api/agent/sessions/2026-12-07")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["trading_date"], "2026-12-07")
+        self.assertEqual(detail.json()["messages"], [])
+
+        for bad in ("2026-13-40", "not-a-date", "2026-1-1"):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.client.get(f"/api/agent/sessions/{bad}").status_code, 400)
+                self.assertEqual(self.client.delete(f"/api/agent/sessions/{bad}").status_code, 400)
+
+        deleted = self.client.delete("/api/agent/sessions/2026-12-07")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json(), {"cleared": True, "trading_date": "2026-12-07"})
+
+    def test_chat_persists_per_trading_date_and_keeps_context_isolated(self):
+        prompts = []
+
+        async def stream(binary, prompt, **options):
+            prompts.append(prompt)
+            yield "ANSWER"
+
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "codex", "LLM_MODEL": "", "LLM_EFFORT": "medium"}),
+            patch.object(web_server, "analyze_symbol", return_value={}),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", return_value={}),
+            patch.object(web_server, "stream_codex", stream),
+        ):
+            first = self.client.post("/api/agent/chat", json={
+                "message": "AAPL 今日怎么看", "trading_date": "2026-12-07", "symbol": "AAPL",
+            })
+            second = self.client.post("/api/agent/chat", json={
+                "message": "TSLA 今日怎么看", "trading_date": "2026-12-04", "symbol": "TSLA",
+            })
+            third = self.client.post("/api/agent/chat", json={
+                "message": "继续分析 AAPL", "trading_date": "2026-12-07", "symbol": "AAPL",
+            })
+
+        for response, expected_date in ((first, "2026-12-07"), (second, "2026-12-04"), (third, "2026-12-07")):
+            self.assertEqual(response.status_code, 200)
+            self.assertIn(f'event: done\ndata: {{"trading_date": "{expected_date}"}}', response.text)
+
+        day1 = self.client.get("/api/agent/sessions/2026-12-07").json()
+        day2 = self.client.get("/api/agent/sessions/2026-12-04").json()
+        self.assertEqual(len(day1["messages"]), 4)
+        self.assertEqual(len(day2["messages"]), 2)
+        self.assertEqual(day1["messages"][0]["content"], "AAPL 今日怎么看")
+        self.assertEqual(day1["messages"][1]["content"], "ANSWER")
+        self.assertEqual(day2["messages"][0]["content"], "TSLA 今日怎么看")
+        self.assertIn("AAPL", day1["symbols"])
+        self.assertIn("TSLA", day2["symbols"])
+        self.assertNotIn("TSLA", day1["symbols"])
+
+        # Third turn sent no history: the API restored only the 2026-12-07 window.
+        self.assertIn("AAPL 今日怎么看", prompts[2])
+        self.assertNotIn("TSLA 今日怎么看", prompts[2])
+        self.assertIn("继续分析 AAPL", prompts[2])
+
+        listing = self.client.get("/api/agent/sessions").json()
+        summaries = {s["trading_date"]: s for s in listing["sessions"]}
+        self.assertEqual(summaries["2026-12-07"]["message_count"], 4)
+        self.assertEqual(summaries["2026-12-04"]["message_count"], 2)
+        self.assertEqual(summaries["2026-12-07"]["preview"], "ANSWER")
+
+
+if __name__ == "__main__":
+    unittest.main()

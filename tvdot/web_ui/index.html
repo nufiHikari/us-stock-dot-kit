@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuantDesk Pro · 专业美股 K 线与 AI Agent 研判终端</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js" defer></script>
+  <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="terminal-shell">
+    <!-- Single 38px Institutional Top Toolbar -->
+    <header class="topbar">
+      <div class="tb-left">
+        <span class="brand-dot" title="QuantDesk Pro"></span>
+        <form id="symbol-form" class="symbol-form">
+          <input id="symbol-input" type="text" value="NVDA" placeholder="代码" aria-label="Ticker Symbol" />
+          <select id="quick-ticker-select" aria-label="Quick Tickers" title="快速切换美股">
+            <option value="NVDA" selected>NVDA</option>
+            <option value="AAPL">AAPL</option>
+            <option value="MSFT">MSFT</option>
+            <option value="AMZN">AMZN</option>
+            <option value="META">META</option>
+            <option value="TSLA">TSLA</option>
+            <option value="AMD">AMD</option>
+            <option value="SPY">SPY</option>
+            <option value="QQQ">QQQ</option>
+            <option value="SMH">SMH</option>
+          </select>
+        </form>
+
+        <div class="tb-sep"></div>
+
+        <div class="pill-group" id="interval-pills" aria-label="Timeframes">
+          <button type="button" class="pill" data-interval="5m">5m</button>
+          <button type="button" class="pill" data-interval="15m">15m</button>
+          <button type="button" class="pill" data-interval="30m">30m</button>
+          <button type="button" class="pill" data-interval="1h">1h</button>
+          <button type="button" class="pill" data-interval="4h">4h</button>
+          <button type="button" class="pill active" data-interval="1d">1d</button>
+          <button type="button" class="pill" data-interval="1w">1w</button>
+        </div>
+
+        <select id="period-select" aria-label="Period" title="回看历史区间" class="tb-select">
+          <option value="5d">5D</option>
+          <option value="1mo">1M</option>
+          <option value="3mo">3M</option>
+          <option value="6mo" selected>6M</option>
+          <option value="1y">1Y</option>
+          <option value="2y">2Y</option>
+          <option value="5y">5Y</option>
+        </select>
+
+        <label class="tb-check" title="包含美股盘前与盘后时段">
+          <input type="checkbox" id="prepost-toggle" /> RTH+ETH
+        </label>
+
+        <div class="tb-sep"></div>
+
+        <div class="ind-toggle-strip" id="overlay-toggles">
+          <button type="button" class="ind-pill active" data-ind="VRVP" title="成交量分布直方图 + POC">VRVP</button>
+          <button type="button" class="ind-pill active" data-ind="GMMA" title="顾比 12 EMA 均线束">GMMA</button>
+          <button type="button" class="ind-pill active" data-ind="EMA20">EMA20</button>
+          <button type="button" class="ind-pill active" data-ind="VWAP">VWAP</button>
+          <button type="button" class="ind-pill" data-ind="BOLL">BOLL</button>
+          <button type="button" class="ind-pill active" data-ind="PA" title="供需区 + L1/L2/L3 关键位">PA</button>
+          <button type="button" class="ind-pill active" data-ind="TD" title="TD Aggressive 13 / 标准 13 / 淡化 Setup 9 衰竭标记">A13</button>
+          <button type="button" class="ind-pill active" data-ind="ST" title="SuperTrend 趋势止损线">ST</button>
+          <button type="button" class="ind-pill active" data-ind="PROJ" title="零前瞻盈亏比推演框">PROJ</button>
+        </div>
+
+        <div class="tb-sep"></div>
+
+        <div class="ind-toggle-strip" id="subplot-toggles">
+          <button type="button" class="ind-pill active" data-sub="VOL">VOL</button>
+          <button type="button" class="ind-pill active" data-sub="MACD">MACD</button>
+          <button type="button" class="ind-pill active" data-sub="KDJ">KDJ</button>
+          <button type="button" class="ind-pill" data-sub="RSI">RSI</button>
+        </div>
+      </div>
+
+      <div class="tb-right">
+        <span id="live-tick-pill" class="live-tick-pill">
+          <span class="live-dot"></span> LIVE TICK <strong id="live-tick-price">--</strong>
+        </span>
+        <select id="auto-refresh-select" aria-label="Auto Refresh" title="自动刷新间隔" class="tb-select">
+          <option value="0" selected>自动: 关</option>
+          <option value="15">15s</option>
+          <option value="30">30s</option>
+          <option value="60">60s</option>
+        </select>
+        <button id="bell-btn" type="button" class="tb-btn" title="查看预警通知">
+          🔔 <span id="bell-badge" class="bell-badge hidden">0</span>
+        </button>
+        <button id="datasource-btn" type="button" class="tb-btn" title="数据源配置">Yahoo</button>
+        <span id="llm-badge" class="llm-pill offline">规则模式</span>
+        <button id="settings-btn" type="button" class="tb-btn">模型设置</button>
+      </div>
+    </header>
+
+    <!-- Main Full-Bleed 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Main Trading Column -->
+      <section class="left-column">
+        <div class="chart-stack">
+          <!-- Main Candlestick + Canvas HUD Overlay -->
+          <div class="chart-main-wrap" id="chart-main-wrap">
+            <div class="chart-hud-tl">
+              <div class="hud-line1" id="hud-ohlcv">NVDA · 1D 加载中...</div>
+              <div class="hud-line2" id="hud-emas">GMMA / EMA20 / VWAP</div>
+            </div>
+            <div class="chart-hud-tr">
+              <span id="hud-score-pill" class="hud-score-pill">评分 --</span>
+              <span id="hud-atr-pill" class="hud-meta-pill">ATR --</span>
+              <button id="refresh-btn" type="button" class="hud-refresh-btn" title="刷新行情">↻</button>
+            </div>
+            <div id="chart-loading" class="chart-loading hidden">正在加载 K 线与全套机构级指标...</div>
+            <div id="chart-main" class="chart-main"></div>
+            <canvas id="chart-overlay-canvas" class="chart-overlay-canvas"></canvas>
+          </div>
+
+          <!-- Zero-Gap Synchronized Sub-Panes -->
+          <div id="chart-subpanes" class="chart-subpanes"></div>
+        </div>
+
+        <!-- Bottom Collapsible Dock -->
+        <section class="bottom-dock" id="bottom-dock">
+          <div class="dock-header">
+            <div class="dock-tabs">
+              <button type="button" class="dock-tab active" data-tab="track">决策轨 <span id="track-count-badge" class="dock-count">0</span></button>
+              <button type="button" class="dock-tab" data-tab="screener">美股选股</button>
+              <button type="button" class="dock-tab" data-tab="backtest">策略回测</button>
+              <button type="button" class="dock-tab" data-tab="alerts">定时预警</button>
+              <button type="button" class="dock-tab" data-tab="matrix">指标明细</button>
+            </div>
+            <div class="dock-actions">
+              <span id="track-legend" class="track-legend"></span>
+              <button id="dock-expand-btn" type="button" class="tb-btn">展开</button>
+            </div>
+          </div>
+
+          <div class="dock-body">
+            <!-- Tab 1: Decision Track -->
+            <div id="tab-track" class="dock-panel active">
+              <div id="decision-track-wrap" class="decision-track-wrap">
+                <div class="empty-hint">等待提取历史信号事件...</div>
+              </div>
+            </div>
+
+            <!-- Tab 2: US Stock Screener -->
+            <div id="tab-screener" class="dock-panel">
+              <div class="tool-toolbar">
+                <select id="scr-universe" aria-label="Universe">
+                  <option value="us_top50">US Top 50</option>
+                  <option value="mag7">Mag 7 科技七巨头</option>
+                  <option value="semis">半导体芯片</option>
+                  <option value="etfs">核心 ETF</option>
+                </select>
+                <select id="scr-strategy" aria-label="Strategy">
+                  <option value="all">全部综合评分排序</option>
+                  <option value="bullish_trend">多头趋势 (Bullish Trend)</option>
+                  <option value="bb_squeeze">布林带收口 (BB Squeeze)</option>
+                  <option value="oversold_bounce">超卖反弹 (Oversold Bounce)</option>
+                  <option value="volume_breakout">放量突破 (Volume Breakout)</option>
+                  <option value="macd_golden_cross">MACD 金叉</option>
+                  <option value="supertrend_flip">SuperTrend 翻多</option>
+                  <option value="high_momentum">高动量强势</option>
+                </select>
+                <input id="scr-symbols" type="text" placeholder="自定义代码(可选, 如 NVDA,AMD,PLTR)" class="input-md" />
+                <input id="scr-expr" type="text" placeholder="安全表达式(如 RSI < 35 and VOL_RATIO > 1.5)" class="input-lg" />
+                <button id="scr-run-btn" type="button" class="btn btn-primary">扫描选股</button>
+              </div>
+              <div id="scr-status" class="tool-status">点击「扫描选股」过滤美股标的（点击结果行可一键切换主图）。</div>
+              <div id="scr-table-wrap" class="table-wrap"></div>
+            </div>
+
+            <!-- Tab 3: Strategy Backtester -->
+            <div id="tab-backtest" class="dock-panel">
+              <div class="tool-toolbar">
+                <input id="bt-symbol" type="text" value="NVDA" placeholder="代码" class="input-xs" />
+                <select id="bt-strategy" aria-label="Backtest Strategy">
+                  <option value="supertrend">SuperTrend 趋势跟随</option>
+                  <option value="ema_cross">EMA 双均线交叉</option>
+                  <option value="rsi_reversion">RSI 超卖超买均值回归</option>
+                  <option value="bb_breakout">布林带上轨突破</option>
+                  <option value="macd_trend">MACD + SMA200 趋势</option>
+                </select>
+                <select id="bt-period" aria-label="Backtest Period">
+                  <option value="1y">1年</option>
+                  <option value="2y" selected>2年</option>
+                  <option value="5y">5年</option>
+                </select>
+                <input id="bt-cash" type="number" value="10000" min="100" step="1000" class="input-sm" title="初始资金 (USD)" />
+                <input id="bt-comm" type="number" value="0.001" min="0" max="0.05" step="0.0005" class="input-xs" title="单边手续费率" />
+                <label class="tb-check"><input type="checkbox" id="bt-optimize" /> 参数寻优</label>
+                <button id="bt-run-btn" type="button" class="btn btn-primary">运行回测</button>
+              </div>
+              <div id="bt-metrics-grid" class="diag-grid"></div>
+              <div id="bt-chart-wrap" class="bt-chart-wrap">
+                <div class="empty-hint">点击「运行回测」查看交互式资金曲线与回撤图。</div>
+              </div>
+            </div>
+
+            <!-- Tab 4: Scheduled Alerts -->
+            <div id="tab-alerts" class="dock-panel">
+              <div class="tool-toolbar">
+                <label class="tb-check">
+                  <input type="checkbox" id="al-sched-enabled" /> 后台自动监控
+                </label>
+                <select id="al-sched-interval" aria-label="Check Interval">
+                  <option value="1">每 1 分钟</option>
+                  <option value="5">每 5 分钟</option>
+                  <option value="15" selected>每 15 分钟</option>
+                  <option value="30">每 30 分钟</option>
+                  <option value="60">每 60 分钟</option>
+                </select>
+                <button id="al-check-now-btn" type="button" class="btn btn-primary">立即检查</button>
+                <button id="al-clear-notif-btn" type="button" class="btn btn-ghost">清空通知</button>
+                <span id="al-sched-status" class="tool-status-inline"></span>
+              </div>
+
+              <form id="al-add-form" class="tool-toolbar">
+                <input id="al-symbol" type="text" value="NVDA" placeholder="代码" class="input-xs" required />
+                <select id="al-condition" aria-label="Alert Condition"></select>
+                <input id="al-threshold" type="number" step="any" placeholder="阈值(按需)" class="input-sm" />
+                <select id="al-interval" aria-label="Rule Interval">
+                  <option value="5m">5m</option>
+                  <option value="15m">15m</option>
+                  <option value="1h">1h</option>
+                  <option value="4h">4h</option>
+                  <option value="1d" selected>1d</option>
+                </select>
+                <input id="al-note" type="text" placeholder="备注说明" class="input-md" />
+                <button type="submit" class="btn btn-primary">添加规则</button>
+              </form>
+
+              <div class="alerts-split">
+                <div>
+                  <h4 class="sub-heading">当前监控规则 (alerts.json)</h4>
+                  <div id="al-rules-wrap" class="table-wrap"></div>
+                </div>
+                <div>
+                  <h4 class="sub-heading">最近触发记录</h4>
+                  <div id="al-notifs-wrap" class="table-wrap"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Tab 5: Indicator Matrix -->
+            <div id="tab-matrix" class="dock-panel">
+              <div id="matrix-table-wrap" class="table-wrap"></div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- Right Institutional AI Research & Copilot Sidebar -->
+      <aside class="right-sidebar">
+        <div class="sidebar-tabs">
+          <button type="button" class="sb-tab active" data-sb="brief">实时研判 HUD</button>
+          <button type="button" class="sb-tab" data-sb="chat">AI 对话 Copilot</button>
+        </div>
+
+        <!-- Panel A: Institutional Live AI Research HUD -->
+        <div id="sb-brief" class="sb-panel active">
+          <div class="brief-head">
+            <div>
+              <span class="brief-tag">综合</span>
+              <strong id="brief-sym-title">NVDA · 1D</strong>
+              <span id="brief-time" class="brief-time">--</span>
+            </div>
+            <span id="brief-bias-pill" class="bias-pill">--</span>
+          </div>
+
+          <div id="brief-narrative" class="brief-narrative">
+            正在拉取多周期共振数据与结构位阶...
+          </div>
+
+          <div class="plan-header">
+            <span>未来 6 根零前瞻预测与交易剧本</span>
+            <span id="plan-status-tag" class="plan-status">--</span>
+          </div>
+          <div id="plan-grid" class="plan-grid">
+            <div class="plan-cell"><span>预测方向</span><strong>--</strong></div>
+            <div class="plan-cell"><span>当前价</span><strong>--</strong></div>
+            <div class="plan-cell"><span>主目标 TP</span><strong>--</strong></div>
+            <div class="plan-cell"><span>止损失效 SL</span><strong>--</strong></div>
+            <div class="plan-cell"><span>备用反向位</span><strong>--</strong></div>
+            <div class="plan-cell"><span>ATR(14)</span><strong>--</strong></div>
+            <div class="plan-cell"><span>盈亏比 R:R</span><strong>--</strong></div>
+            <div class="plan-cell"><span>模型模式</span><strong>--</strong></div>
+          </div>
+
+          <div class="brief-actions">
+            <button id="upgrade-ai-btn" type="button" class="btn-upgrade">✦ 升级真 AI 深度推演</button>
+            <button id="refresh-brief-btn" type="button" class="tb-btn">↻ 刷新共振</button>
+          </div>
+
+          <div class="capsule-section">
+            <div class="capsule-head">
+              <span>实盘 K 线 CAPSULE · 多周期结构</span>
+            </div>
+            <div class="mini-card">
+              <div class="mini-card-head">
+                <span id="mini-macro-title">4H 大周期结构 (EMA20 / 200MA)</span>
+                <span id="mini-macro-pill" class="mini-pill">--</span>
+              </div>
+              <div id="mini-chart-macro" class="mini-chart-box"></div>
+            </div>
+            <div class="mini-card">
+              <div class="mini-card-head">
+                <span id="mini-micro-title">15M 短周期节奏 (EMA20 / VWAP)</span>
+                <span id="mini-micro-pill" class="mini-pill">--</span>
+              </div>
+              <div id="mini-chart-micro" class="mini-chart-box"></div>
+            </div>
+          </div>
+
+          <div id="levels-strip" class="levels-strip"></div>
+
+          <div id="factor-agents-wrap" class="factor-agents-wrap"></div>
+        </div>
+
+        <!-- Panel B: Streaming AI Copilot Chat -->
+        <div id="sb-chat" class="sb-panel">
+          <div class="copilot-bar">
+            <div class="copilot-session-row">
+              <select id="chat-session-select" class="copilot-session-select" title="切换美股交易日聊天窗口" aria-label="美股交易日聊天窗口"></select>
+              <input id="chat-date-picker" class="copilot-date-picker" type="date" title="跳转到指定交易日窗口" aria-label="指定美股交易日" />
+              <button id="chat-today-btn" type="button" class="tb-btn" title="回到当前美股交易日窗口">今日</button>
+              <button id="clear-chat-btn" type="button" class="tb-btn" title="清空当前选中的交易日窗口">清空本日</button>
+            </div>
+            <div id="chat-session-meta" class="copilot-meta">正在加载美股交易日窗口...</div>
+          </div>
+
+          <div id="chat-messages" class="chat-messages">
+            <div class="chat-empty">
+              <p>我是 QuantDesk AI Copilot，可直接对当前标的进行深度量化推演或调用选股/回测工具：</p>
+              <div class="prompt-chips">
+                <button type="button" class="prompt-chip" data-prompt="三周期共振深度推演当前标的，结合 GMMA、VRVP 与供需区给出多空剧本与 ATR 止损位">三周期共振 + VRVP 深度推演</button>
+                <button type="button" class="prompt-chip" data-prompt="对比当前标的与 SPY 和 QQQ 的强弱">对比当前标的与 SPY 和 QQQ</button>
+                <button type="button" class="prompt-chip" data-prompt="在 us_top50 扫描布林带收口标的">扫描 us_top50 布林带收口</button>
+                <button type="button" class="prompt-chip" data-prompt="对当前标的回测 SuperTrend 策略并评估夏普与回撤">回测当前标的 SuperTrend</button>
+                <button type="button" class="prompt-chip" data-prompt="检查所有预警规则是否触发">检查所有预警规则</button>
+              </div>
+            </div>
+          </div>
+
+          <form id="chat-form" class="chat-form">
+            <textarea id="chat-input" rows="2" placeholder="提问如：分析 NVDA / 在 semis 扫描超卖反弹 / 回测 AAPL..."></textarea>
+            <button id="chat-send-btn" type="submit" class="btn btn-primary">发送</button>
+          </form>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Settings Modal (LLM + Data Source) -->
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-tabs">
+          <button type="button" class="modal-tab-btn active" data-modal-tab="llm">AI 模型配置</button>
+          <button type="button" class="modal-tab-btn" data-modal-tab="datasource">行情数据源 (Alpaca)</button>
+        </div>
+        <button id="modal-close-btn" type="button" class="tb-btn">关闭</button>
+      </div>
+
+      <form id="llm-config-form" class="modal-body">
+        <div class="preset-row">
+          <span class="row-label">快速填充：</span>
+          <button type="button" class="chip preset-btn" data-provider="antigravity" data-model="" data-base="">Antigravity (本机)</button>
+          <button type="button" class="chip preset-btn" data-provider="codex" data-model="" data-base="">Codex (本机)</button>
+          <button type="button" class="chip preset-btn" data-provider="openai" data-model="gpt-4o-mini" data-base="">OpenAI</button>
+          <button type="button" class="chip preset-btn" data-provider="openai" data-model="deepseek-chat" data-base="https://api.deepseek.com/v1">DeepSeek</button>
+          <button type="button" class="chip preset-btn" data-provider="gemini" data-model="gemini-2.5-flash" data-base="">Gemini</button>
+          <button type="button" class="chip preset-btn" data-provider="anthropic" data-model="claude-3-5-sonnet-latest" data-base="">Claude</button>
+          <button type="button" class="chip preset-btn" data-provider="openai" data-model="qwen2.5:14b" data-base="http://127.0.0.1:11434/v1">本地 Ollama</button>
+        </div>
+        <label>
+          <span>Provider</span>
+          <select id="cfg-provider">
+            <option value="antigravity">Google Antigravity (本机 agy CLI · 免 Key)</option>
+            <option value="codex">OpenAI Codex (本机 codex CLI · 免 Key)</option>
+            <option value="openai" selected>OpenAI / 兼容接口 (DeepSeek, OpenRouter, Ollama)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="anthropic">Anthropic Claude</option>
+          </select>
+        </label>
+        <label data-cfg-http>
+          <span>API Key <small id="cfg-key-hint"></small></span>
+          <input id="cfg-api-key" type="password" placeholder="留空保持现有 Key；本地 Ollama 可填 ollama" autocomplete="off" />
+        </label>
+        <label id="cfg-model-row">
+          <span>Model</span>
+          <input id="cfg-model" type="text" placeholder="gpt-4o-mini / deepseek-chat / gemini-2.5-flash" />
+        </label>
+        <label data-cfg-http>
+          <span>Base URL（可选，OpenAI 兼容接口或本地 Ollama 填写）</span>
+          <input id="cfg-base-url" type="text" placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1" />
+        </label>
+        <div id="cfg-cli-status" class="ds-note cli-status hidden" data-cfg-local role="status"></div>
+        <label class="hidden" data-cfg-local>
+          <span class="label-inline">
+            <span>Model（本机可用型号）</span>
+            <button id="cfg-models-refresh" type="button" class="link-btn" title="重新从本机 CLI 读取模型列表">↻ 刷新列表</button>
+          </span>
+          <select id="cfg-local-model-select">
+            <option value="">使用 CLI 内置默认模型</option>
+            <option value="__custom__">手动输入自定义型号...</option>
+          </select>
+        </label>
+        <label id="cfg-effort-row" class="hidden">
+          <span>推理强度</span>
+          <select id="cfg-effort">
+            <option value="low">低 (low)</option>
+            <option value="medium" selected>中 (medium)</option>
+            <option value="high">高 (high)</option>
+            <option value="xhigh">极高 (xhigh)</option>
+            <option value="max">最高 (max)</option>
+          </select>
+        </label>
+        <div id="cfg-effort-hint" class="cfg-hint hidden"></div>
+        <label class="hidden" data-cfg-local>
+          <span>CLI 路径（可选）</span>
+          <input id="cfg-cli-path" type="text" placeholder="留空自动探测" />
+        </label>
+        <label id="cfg-chart-row" class="cfg-checkbox hidden">
+          <input id="cfg-attach-chart" type="checkbox" />
+          <span>附带当前标的 K 线图 PNG 视觉看图</span>
+        </label>
+        <div id="cfg-feedback" class="cfg-feedback" role="status"></div>
+        <div class="modal-actions">
+          <button id="cfg-clear-btn" type="button" class="btn btn-ghost">切回离线规则模式</button>
+          <button id="cfg-test-btn" type="button" class="btn btn-ghost">测试连接</button>
+          <button type="submit" class="btn btn-primary">保存并立即生效</button>
+        </div>
+      </form>
+
+      <form id="datasource-config-form" class="modal-body hidden">
+        <div class="ds-note">
+          Yahoo Finance 对 <code>1m/5m/15m/30m</code> 免费历史上限为 7~60 天。注册免费的
+          <strong>Alpaca Paper Trading</strong> 账号并填入 API Key 后，可解锁多年分钟级历史 K 线与盘前盘后数据。
+        </div>
+        <label>
+          <span>数据源模式</span>
+          <select id="ds-source">
+            <option value="auto">自动（已配置 Alpaca 时优先 Alpaca，失败自动回退 Yahoo）</option>
+            <option value="alpaca">仅使用 Alpaca</option>
+            <option value="yfinance">仅使用 Yahoo Finance (免费免 Key)</option>
+          </select>
+        </label>
+        <label>
+          <span>Alpaca API Key ID <small id="ds-key-hint"></small></span>
+          <input id="ds-api-key" type="text" placeholder="留空保持现有 Key ID（如 PK...）" autocomplete="off" />
+        </label>
+        <label>
+          <span>Alpaca API Secret Key</span>
+          <input id="ds-api-secret" type="password" placeholder="留空保持现有 Secret" autocomplete="off" />
+        </label>
+        <label>
+          <span>Alpaca 行情 Feed</span>
+          <select id="ds-feed">
+            <option value="iex">IEX（免费版默认：实时+多年分钟历史）</option>
+            <option value="sip">SIP（付费全市场合并源）</option>
+          </select>
+        </label>
+        <div id="ds-feedback" class="cfg-feedback"></div>
+        <div class="modal-actions">
+          <button id="ds-test-btn" type="button" class="btn btn-ghost">测试 Alpaca 连接</button>
+          <button id="ds-clear-btn" type="button" class="btn btn-ghost">清除 Alpaca Key</button>
+          <button type="submit" class="btn btn-primary">保存数据源设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</body>
+</html>

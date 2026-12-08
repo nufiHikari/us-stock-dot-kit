@@ -1,0 +1,28 @@
+# Secrets & local runtime config
+.env
+.env.*
+!.env.example
+
+# Personal alerts & runtime state
+alerts.json
+alert_state.json
+
+# Generated charts, backtest HTML, and personal Copilot chat sessions
+outputs/
+
+# Python virtualenv & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# OS & editor artifacts
+.DS_Store
+*.log
+.idea/
+.vscode/

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "us-stock-dot-kit"
+version = "0.1.0"
+description = "US Stock TradingView-Replacement Toolkit for ChatGPT Dot (charts, indicators, screener, alerts, backtesting, AI briefing & remote MCP)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "yfinance>=0.2.50",
+    "pandas>=2.2.0",
+    "numpy>=1.26.0",
+    "matplotlib>=3.9.0",
+    "plotly>=5.24.0",
+    "backtesting>=0.3.3",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-dotenv>=1.0.1",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.6.0",
+    "uvicorn>=0.32.0",
+    "starlette>=0.40.0",
+]
+tv = [
+    "tvscreener>=0.1.0",
+]
+
+[project.scripts]
+tvdot = "tvdot.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tvdot"]

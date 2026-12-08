@@ -1,0 +1,1935 @@
+(() => {
+  const GMMA_FAST_COLORS = ["#facc15", "#eab308", "#f59e0b", "#fbbf24", "#d97706", "#ca8a04"];
+  const GMMA_SLOW_COLORS = ["#38bdf8", "#0ea5e9", "#0284c7", "#60a5fa", "#818cf8", "#6366f1"];
+  const GMMA_FAST_KEYS = ["EMA3", "EMA5", "EMA8", "EMA10", "EMA12", "EMA15"];
+  const GMMA_SLOW_KEYS = ["EMA30", "EMA35", "EMA40", "EMA45", "EMA50", "EMA60"];
+  const LOCAL_AGENT_NAMES = { antigravity: "Antigravity (agy)", codex: "Codex (codex)" };
+  const HTTP_MODEL_PLACEHOLDER = "gpt-4o-mini / deepseek-chat / gemini-2.5-flash";
+  const EFFORT_OPTIONS = [
+    ["low", "低 (low)"],
+    ["medium", "中 (medium)"],
+    ["high", "高 (high)"],
+    ["xhigh", "极高 (xhigh)"],
+    ["max", "最高 (max)"],
+  ];
+
+  const state = {
+    symbol: "NVDA",
+    period: "6mo",
+    interval: "1d",
+    prepost: false,
+    autoRefreshSec: 0,
+    autoRefreshTimer: null,
+    overlays: new Set(["VRVP", "GMMA", "EMA20", "VWAP", "PA", "TD", "ST", "PROJ"]),
+    subplots: new Set(["VOL", "MACD", "KDJ"]),
+    chartPayload: null,
+    briefPayload: null,
+    mainChart: null,
+    candleSeries: null,
+    subCharts: [],
+    subSeriesInfo: [],
+    miniCharts: [],
+    chatHistory: [],
+    activeTradingDate: "",
+    currentUsTradingDate: "",
+    chatSessions: [],
+    streaming: false,
+    unreadAlerts: 0,
+    overlayRaf: null,
+    llmConfig: null,
+    llmFormProvider: "openai",
+    testedCli: null,
+    localModelsCache: {},
+    localModelsRequestId: 0,
+    localModelCustomMode: false,
+    localModelsLoading: false,
+  };
+
+  const els = {
+    symbolForm: document.getElementById("symbol-form"),
+    symbolInput: document.getElementById("symbol-input"),
+    quickTickerSelect: document.getElementById("quick-ticker-select"),
+    intervalPills: document.getElementById("interval-pills"),
+    periodSelect: document.getElementById("period-select"),
+    prepostToggle: document.getElementById("prepost-toggle"),
+    autoRefreshSelect: document.getElementById("auto-refresh-select"),
+    overlayToggles: document.getElementById("overlay-toggles"),
+    subplotToggles: document.getElementById("subplot-toggles"),
+    liveTickPrice: document.getElementById("live-tick-price"),
+    bellBtn: document.getElementById("bell-btn"),
+    bellBadge: document.getElementById("bell-badge"),
+    datasourceBtn: document.getElementById("datasource-btn"),
+    llmBadge: document.getElementById("llm-badge"),
+    settingsBtn: document.getElementById("settings-btn"),
+    hudOhlcv: document.getElementById("hud-ohlcv"),
+    hudEmas: document.getElementById("hud-emas"),
+    hudScorePill: document.getElementById("hud-score-pill"),
+    hudAtrPill: document.getElementById("hud-atr-pill"),
+    refreshBtn: document.getElementById("refresh-btn"),
+    chartLoading: document.getElementById("chart-loading"),
+    chartMainWrap: document.getElementById("chart-main-wrap"),
+    chartMain: document.getElementById("chart-main"),
+    overlayCanvas: document.getElementById("chart-overlay-canvas"),
+    chartSubpanes: document.getElementById("chart-subpanes"),
+    bottomDock: document.getElementById("bottom-dock"),
+    dockExpandBtn: document.getElementById("dock-expand-btn"),
+    trackCountBadge: document.getElementById("track-count-badge"),
+    trackLegend: document.getElementById("track-legend"),
+    decisionTrackWrap: document.getElementById("decision-track-wrap"),
+    matrixTableWrap: document.getElementById("matrix-table-wrap"),
+    scrUniverse: document.getElementById("scr-universe"),
+    scrStrategy: document.getElementById("scr-strategy"),
+    scrSymbols: document.getElementById("scr-symbols"),
+    scrExpr: document.getElementById("scr-expr"),
+    scrRunBtn: document.getElementById("scr-run-btn"),
+    scrStatus: document.getElementById("scr-status"),
+    scrTableWrap: document.getElementById("scr-table-wrap"),
+    btSymbol: document.getElementById("bt-symbol"),
+    btStrategy: document.getElementById("bt-strategy"),
+    btPeriod: document.getElementById("bt-period"),
+    btCash: document.getElementById("bt-cash"),
+    btComm: document.getElementById("bt-comm"),
+    btOptimize: document.getElementById("bt-optimize"),
+    btRunBtn: document.getElementById("bt-run-btn"),
+    btMetricsGrid: document.getElementById("bt-metrics-grid"),
+    btChartWrap: document.getElementById("bt-chart-wrap"),
+    alSchedEnabled: document.getElementById("al-sched-enabled"),
+    alSchedInterval: document.getElementById("al-sched-interval"),
+    alCheckNowBtn: document.getElementById("al-check-now-btn"),
+    alClearNotifBtn: document.getElementById("al-clear-notif-btn"),
+    alSchedStatus: document.getElementById("al-sched-status"),
+    alAddForm: document.getElementById("al-add-form"),
+    alSymbol: document.getElementById("al-symbol"),
+    alCondition: document.getElementById("al-condition"),
+    alThreshold: document.getElementById("al-threshold"),
+    alInterval: document.getElementById("al-interval"),
+    alNote: document.getElementById("al-note"),
+    alRulesWrap: document.getElementById("al-rules-wrap"),
+    alNotifsWrap: document.getElementById("al-notifs-wrap"),
+    briefSymTitle: document.getElementById("brief-sym-title"),
+    briefTime: document.getElementById("brief-time"),
+    briefBiasPill: document.getElementById("brief-bias-pill"),
+    briefNarrative: document.getElementById("brief-narrative"),
+    planStatusTag: document.getElementById("plan-status-tag"),
+    planGrid: document.getElementById("plan-grid"),
+    upgradeAiBtn: document.getElementById("upgrade-ai-btn"),
+    refreshBriefBtn: document.getElementById("refresh-brief-btn"),
+    miniMacroTitle: document.getElementById("mini-macro-title"),
+    miniMacroPill: document.getElementById("mini-macro-pill"),
+    miniChartMacro: document.getElementById("mini-chart-macro"),
+    miniMicroTitle: document.getElementById("mini-micro-title"),
+    miniMicroPill: document.getElementById("mini-micro-pill"),
+    miniChartMicro: document.getElementById("mini-chart-micro"),
+    levelsStrip: document.getElementById("levels-strip"),
+    factorAgentsWrap: document.getElementById("factor-agents-wrap"),
+    chatMessages: document.getElementById("chat-messages"),
+    chatForm: document.getElementById("chat-form"),
+    chatInput: document.getElementById("chat-input"),
+    chatSendBtn: document.getElementById("chat-send-btn"),
+    clearChatBtn: document.getElementById("clear-chat-btn"),
+    chatSessionSelect: document.getElementById("chat-session-select"),
+    chatDatePicker: document.getElementById("chat-date-picker"),
+    chatTodayBtn: document.getElementById("chat-today-btn"),
+    chatSessionMeta: document.getElementById("chat-session-meta"),
+    settingsModal: document.getElementById("settings-modal"),
+    modalCloseBtn: document.getElementById("modal-close-btn"),
+    llmConfigForm: document.getElementById("llm-config-form"),
+    dsConfigForm: document.getElementById("datasource-config-form"),
+    cfgProvider: document.getElementById("cfg-provider"),
+    cfgApiKey: document.getElementById("cfg-api-key"),
+    cfgKeyHint: document.getElementById("cfg-key-hint"),
+    cfgModel: document.getElementById("cfg-model"),
+    cfgModelRow: document.getElementById("cfg-model-row"),
+    cfgLocalModelSelect: document.getElementById("cfg-local-model-select"),
+    cfgModelsRefresh: document.getElementById("cfg-models-refresh"),
+    cfgBaseUrl: document.getElementById("cfg-base-url"),
+    cfgCliStatus: document.getElementById("cfg-cli-status"),
+    cfgCliPath: document.getElementById("cfg-cli-path"),
+    cfgEffort: document.getElementById("cfg-effort"),
+    cfgEffortRow: document.getElementById("cfg-effort-row"),
+    cfgEffortHint: document.getElementById("cfg-effort-hint"),
+    cfgAttachChart: document.getElementById("cfg-attach-chart"),
+    cfgChartRow: document.getElementById("cfg-chart-row"),
+    cfgTestBtn: document.getElementById("cfg-test-btn"),
+    cfgClearBtn: document.getElementById("cfg-clear-btn"),
+    cfgFeedback: document.getElementById("cfg-feedback"),
+    dsSource: document.getElementById("ds-source"),
+    dsApiKey: document.getElementById("ds-api-key"),
+    dsApiSecret: document.getElementById("ds-api-secret"),
+    dsKeyHint: document.getElementById("ds-key-hint"),
+    dsFeed: document.getElementById("ds-feed"),
+    dsFeedback: document.getElementById("ds-feedback"),
+    dsTestBtn: document.getElementById("ds-test-btn"),
+    dsClearBtn: document.getElementById("ds-clear-btn"),
+  };
+
+  const CHAT_WELCOME_HTML = els.chatMessages
+    ? els.chatMessages.innerHTML
+    : '<div class="chat-empty"><p>对话已清空，请输入新的看盘问题。</p></div>';
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function renderMarkdown(md) {
+    const lines = escapeHtml(md).split("\n");
+    const out = [];
+    let inList = false;
+    let i = 0;
+
+    const inlineFmt = (txt) =>
+      txt.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+
+    while (i < lines.length) {
+      const t = lines[i].trim();
+      if (t.startsWith("|") && i + 1 < lines.length && /^\|\s*[-:]+/.test(lines[i + 1].trim())) {
+        closeList();
+        const parseRow = (r) =>
+          r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => inlineFmt(c.trim()));
+        const headers = parseRow(t);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().startsWith("|")) {
+          bodyRows.push(parseRow(lines[i]));
+          i++;
+        }
+        out.push(
+          `<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${bodyRows
+            .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`)
+            .join("")}</tbody></table>`
+        );
+        continue;
+      }
+      if (/^---+$/.test(t)) {
+        closeList();
+        out.push("<hr />");
+      } else if (t.startsWith("## ")) {
+        closeList();
+        out.push(`<h3>${inlineFmt(t.slice(3))}</h3>`);
+      } else if (t.startsWith("### ")) {
+        closeList();
+        out.push(`<h4>${inlineFmt(t.slice(4))}</h4>`);
+      } else if (t.startsWith("&gt; ")) {
+        closeList();
+        out.push(`<blockquote>${inlineFmt(t.slice(5))}</blockquote>`);
+      } else if (t.startsWith("- ") || t.startsWith("* ")) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${inlineFmt(t.slice(2))}</li>`);
+      } else if (!t) {
+        closeList();
+      } else {
+        closeList();
+        out.push(`<p>${inlineFmt(t)}</p>`);
+      }
+      i++;
+    }
+    closeList();
+    return out.join("");
+  }
+
+  function switchDockTab(tabName) {
+    document.querySelectorAll(".dock-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    document.querySelectorAll(".dock-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    if (tabName !== "track") {
+      els.bottomDock.classList.add("expanded");
+      els.dockExpandBtn.textContent = "收起";
+    }
+    setTimeout(relayoutCharts, 60);
+  }
+
+  function switchSidebarTab(name) {
+    document.querySelectorAll(".sb-tab").forEach((b) => b.classList.toggle("active", b.dataset.sb === name));
+    document.querySelectorAll(".sb-panel").forEach((p) => p.classList.toggle("active", p.id === `sb-${name}`));
+  }
+
+  function scheduleOverlayDraw() {
+    if (state.overlayRaf) cancelAnimationFrame(state.overlayRaf);
+    state.overlayRaf = requestAnimationFrame(drawChartOverlay);
+  }
+
+  function drawPill(ctx, x, y, text, bgColor, textColor = "#ffffff", alignRight = true) {
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const padX = 5;
+    const h = 15;
+    const w = ctx.measureText(text).width + padX * 2;
+    const drawX = alignRight ? x - w : x;
+    const drawY = y - h / 2;
+    ctx.fillStyle = bgColor;
+    ctx.beginPath();
+    ctx.roundRect(drawX, drawY, w, h, 3);
+    ctx.fill();
+    ctx.fillStyle = textColor;
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, drawX + padX, y);
+  }
+
+  function drawChartOverlay() {
+    try {
+      const canvas = els.overlayCanvas;
+      const chart = state.mainChart;
+      const series = state.candleSeries;
+      const data = state.chartPayload;
+      if (!canvas || !chart || !series || !data || !data.candles?.length) return;
+
+      const rect = els.chartMainWrap.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const cw = Math.floor(rect.width * dpr);
+      const ch = Math.floor(rect.height * dpr);
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, rect.width, rect.height);
+
+      const plotRight = rect.width - 64;
+      const plotHeight = rect.height - 26;
+      const ts = chart.timeScale();
+
+      // 1. VRVP (Visible Range Volume Profile + POC)
+      if (state.overlays.has("VRVP")) {
+        const range = ts.getVisibleLogicalRange();
+        const fromIdx = Math.max(0, Math.floor(range ? range.from : 0));
+        const toIdx = Math.min(data.candles.length - 1, Math.ceil(range ? range.to : data.candles.length - 1));
+        if (toIdx >= fromIdx) {
+          let minP = Infinity;
+          let maxP = -Infinity;
+          for (let i = fromIdx; i <= toIdx; i++) {
+            const c = data.candles[i];
+            if (c.low < minP) minP = c.low;
+            if (c.high > maxP) maxP = c.high;
+          }
+          if (maxP > minP && Number.isFinite(minP)) {
+            const bins = 34;
+            const step = (maxP - minP) / bins;
+            const buyVol = new Array(bins).fill(0);
+            const sellVol = new Array(bins).fill(0);
+
+            for (let i = fromIdx; i <= toIdx; i++) {
+              const c = data.candles[i];
+              const v = data.volumes[i]?.value || 0;
+              const b = Math.min(bins - 1, Math.max(0, Math.floor((c.close - minP) / step)));
+              if (c.close >= c.open) buyVol[b] += v;
+              else sellVol[b] += v;
+            }
+            let maxTot = 0;
+            let pocBin = 0;
+            for (let b = 0; b < bins; b++) {
+              const tot = buyVol[b] + sellVol[b];
+              if (tot > maxTot) {
+                maxTot = tot;
+                pocBin = b;
+              }
+            }
+            if (maxTot > 0) {
+              const maxBarW = Math.min(130, plotRight * 0.16);
+              for (let b = 0; b < bins; b++) {
+                const pLow = minP + b * step;
+                const pHigh = pLow + step;
+                const y1 = series.priceToCoordinate(pHigh);
+                const y2 = series.priceToCoordinate(pLow);
+                if (y1 === null || y2 === null) continue;
+                const barH = Math.max(1.5, Math.abs(y2 - y1) - 1);
+                const topY = Math.min(y1, y2);
+                const tot = buyVol[b] + sellVol[b];
+                const totW = (tot / maxTot) * maxBarW;
+                const buyW = (buyVol[b] / maxTot) * maxBarW;
+                const sellW = totW - buyW;
+                if (sellW > 0.5) {
+                  ctx.fillStyle = b === pocBin ? "rgba(244, 63, 94, 0.45)" : "rgba(244, 63, 94, 0.22)";
+                  ctx.fillRect(plotRight - totW, topY, sellW, barH);
+                }
+                if (buyW > 0.5) {
+                  ctx.fillStyle = b === pocBin ? "rgba(16, 185, 129, 0.48)" : "rgba(16, 185, 129, 0.24)";
+                  ctx.fillRect(plotRight - buyW, topY, buyW, barH);
+                }
+              }
+              const pocPrice = minP + (pocBin + 0.5) * step;
+              const pocY = series.priceToCoordinate(pocPrice);
+              if (pocY !== null && pocY > 10 && pocY < plotHeight) {
+                ctx.save();
+                ctx.setLineDash([4, 4]);
+                ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(0, pocY);
+                ctx.lineTo(plotRight, pocY);
+                ctx.stroke();
+                ctx.restore();
+                drawPill(ctx, plotRight - 4, pocY, `POC ${pocPrice.toFixed(2)}`, "rgba(245, 158, 11, 0.9)", "#090c12");
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Price Action Supply/Demand Zones + L1/L2/L3 + PDH/PDL
+      const pa = data.price_action;
+      if (state.overlays.has("PA") && pa) {
+        const startX = Math.max(0, ts.logicalToCoordinate(Math.max(0, data.candles.length - 35)) ?? 0);
+        const drawZone = (zone, fill, stroke, tag) => {
+          if (!zone) return;
+          const yTop = series.priceToCoordinate(zone.high);
+          const yBot = series.priceToCoordinate(zone.low);
+          if (yTop === null || yBot === null) return;
+          const top = Math.min(yTop, yBot);
+          const h = Math.max(4, Math.abs(yBot - yTop));
+          ctx.fillStyle = fill;
+          ctx.fillRect(startX, top, plotRight - startX, h);
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(startX, top, plotRight - startX, h);
+          ctx.font = "600 10px sans-serif";
+          ctx.fillStyle = stroke;
+          ctx.fillText(tag, startX + 6, top + 10);
+        };
+        drawZone(pa.supply_zone, "rgba(244, 63, 94, 0.12)", "rgba(244, 63, 94, 0.55)", `Supply ${pa.supply_zone?.low}-${pa.supply_zone?.high}`);
+        drawZone(pa.demand_zone, "rgba(16, 185, 129, 0.12)", "rgba(16, 185, 129, 0.55)", `Demand ${pa.demand_zone?.low}-${pa.demand_zone?.high}`);
+
+        (pa.levels || []).forEach((lv, idx) => {
+          const y = series.priceToCoordinate(lv.price);
+          if (y === null || y < 12 || y > plotHeight) return;
+          const col = idx === 0 ? "#ef5350" : idx === 1 ? "#38bdf8" : "#10b981";
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(startX, y);
+          ctx.lineTo(plotRight, y);
+          ctx.stroke();
+
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(startX + 10, y, 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#090c12";
+          ctx.font = "700 9px sans-serif";
+          ctx.textBaseline = "middle";
+          ctx.fillText(lv.id, startX + 4, y);
+        });
+
+        [
+          ["PDH", pa.pdh, "rgba(56, 189, 248, 0.85)"],
+          ["PDL", pa.pdl, "rgba(244, 63, 94, 0.85)"],
+        ].forEach(([lbl, price, color]) => {
+          if (typeof price !== "number") return;
+          const y = series.priceToCoordinate(price);
+          if (y !== null && y > 12 && y < plotHeight) {
+            drawPill(ctx, plotRight - 4, y, `${lbl} ${price.toFixed(2)}`, color, "#090c12");
+          }
+        });
+      }
+
+      // 3. Zero-Lookahead Projection Box & Arrows (PROJ)
+      const sc = data.scenario;
+      if (state.overlays.has("PROJ") && sc && typeof sc.entry === "number") {
+        const lastIdx = data.candles.length - 1;
+        const x0 = ts.logicalToCoordinate(lastIdx);
+        const x1 = ts.logicalToCoordinate(lastIdx + 8);
+        if (x0 !== null && x1 !== null && x1 > x0) {
+          const yEntry = series.priceToCoordinate(sc.entry);
+          const yTp = series.priceToCoordinate(sc.target);
+          const ySl = series.priceToCoordinate(sc.stop);
+          if (yEntry !== null && yTp !== null && ySl !== null) {
+            // Profit zone
+            ctx.fillStyle = "rgba(16, 185, 129, 0.14)";
+            ctx.fillRect(x0, Math.min(yEntry, yTp), x1 - x0, Math.abs(yTp - yEntry));
+            ctx.strokeStyle = "rgba(16, 185, 129, 0.5)";
+            ctx.strokeRect(x0, Math.min(yEntry, yTp), x1 - x0, Math.abs(yTp - yEntry));
+
+            // Stop zone
+            ctx.fillStyle = "rgba(244, 63, 94, 0.14)";
+            ctx.fillRect(x0, Math.min(yEntry, ySl), x1 - x0, Math.abs(ySl - yEntry));
+            ctx.strokeStyle = "rgba(244, 63, 94, 0.5)";
+            ctx.strokeRect(x0, Math.min(yEntry, ySl), x1 - x0, Math.abs(ySl - yEntry));
+
+            // Primary arrow
+            ctx.save();
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = sc.bias === "bear" ? "#f43f5e" : "#10b981";
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.moveTo(x0, yEntry);
+            ctx.lineTo((x0 + x1) / 2, (yEntry + yTp) * 0.5);
+            ctx.lineTo(x1, yTp);
+            ctx.stroke();
+            ctx.restore();
+
+            drawPill(ctx, x1 + 2, yTp, `TP ${sc.target.toFixed(2)}`, "rgba(16, 185, 129, 0.92)", "#090c12", false);
+            drawPill(ctx, x1 + 2, ySl, `SL ${sc.stop.toFixed(2)}`, "rgba(244, 63, 94, 0.92)", "#ffffff", false);
+          }
+        }
+      }
+
+      // 4. Boxed TD Aggressive 13 (A13) & Standard 13 Badges
+      if (state.overlays.has("TD") && Array.isArray(data.td_signals)) {
+        const stackCounts = new Map();
+        const highlightedBars = new Set();
+        for (const sig of data.td_signals) {
+          if (!["A13_BUY", "A13_SELL", "CD13_BUY", "CD13_SELL"].includes(sig.kind)) continue;
+          const x = ts.logicalToCoordinate(sig.bar_idx);
+          const yCandle = series.priceToCoordinate(sig.price);
+          if (x === null || yCandle === null || x < 8 || x > plotRight - 8) continue;
+
+          // Subtle candle highlight box around triggering bar (once per bar)
+          const candle = data.candles[sig.bar_idx];
+          if (candle && !highlightedBars.has(sig.bar_idx)) {
+            highlightedBars.add(sig.bar_idx);
+            const yH = series.priceToCoordinate(candle.high);
+            const yL = series.priceToCoordinate(candle.low);
+            if (yH !== null && yL !== null) {
+              const topY = Math.min(yH, yL) - 3;
+              const boxH = Math.max(10, Math.abs(yL - yH) + 6);
+              ctx.save();
+              ctx.strokeStyle = sig.bias === "bull" ? "rgba(56, 189, 248, 0.65)" : "rgba(244, 63, 94, 0.65)";
+              ctx.fillStyle = sig.bias === "bull" ? "rgba(56, 189, 248, 0.08)" : "rgba(244, 63, 94, 0.08)";
+              ctx.lineWidth = 1;
+              ctx.fillRect(x - 6, topY, 12, boxH);
+              ctx.strokeRect(x - 6, topY, 12, boxH);
+              ctx.restore();
+            }
+          }
+
+          const stackKey = `${sig.bar_idx}:${sig.bias}`;
+          const stackIdx = stackCounts.get(stackKey) || 0;
+          stackCounts.set(stackKey, stackIdx + 1);
+
+          const isBull = sig.bias === "bull";
+          const isA13 = sig.kind.startsWith("A13");
+          const yOffset = (isBull ? 16 : -16) + (isBull ? 17 : -17) * stackIdx;
+          const badgeY = Math.max(10, Math.min(plotHeight - 10, yCandle + yOffset));
+
+          ctx.font = "700 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+          const txt = sig.label;
+          const padX = 4;
+          const bw = ctx.measureText(txt).width + padX * 2;
+          const bh = 14;
+          const bx = x - bw / 2;
+          const by = badgeY - bh / 2;
+
+          let bg = "#0c1824";
+          let border = "#38bdf8";
+          let fg = "#7dd3fc";
+          if (!isBull && isA13) {
+            bg = "#230d15";
+            border = "#f43f5e";
+            fg = "#fda4af";
+          } else if (isBull && !isA13) {
+            bg = "#0c1f1a";
+            border = "#10b981";
+            fg = "#6ee7b7";
+          } else if (!isBull && !isA13) {
+            bg = "#24160c";
+            border = "#f59e0b";
+            fg = "#fcd34d";
+          }
+
+          ctx.save();
+          ctx.fillStyle = bg;
+          ctx.strokeStyle = border;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = fg;
+          ctx.textBaseline = "middle";
+          ctx.fillText(txt, bx + padX, badgeY + 0.5);
+          ctx.restore();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function destroyMainAndSubCharts() {
+    if (state.mainChart) {
+      state.mainChart.remove();
+      state.mainChart = null;
+    }
+    state.subCharts.forEach((c) => c.remove());
+    state.subCharts = [];
+    state.subSeriesInfo = [];
+    els.chartMain.innerHTML = "";
+    els.chartSubpanes.innerHTML = "";
+  }
+
+  function baseChartOpts(width, height, isIntraday) {
+    return {
+      width: width || 800,
+      height,
+      layout: { background: { color: "#090c12" }, textColor: "#7f8ea3", fontSize: 10 },
+      grid: { vertLines: { color: "#131926" }, horzLines: { color: "#131926" } },
+      crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+      timeScale: { borderColor: "#1c2433", timeVisible: isIntraday, rightOffset: 16 },
+      rightPriceScale: { borderColor: "#1c2433", minimumWidth: 62 },
+    };
+  }
+
+  function renderCharts() {
+    const data = state.chartPayload;
+    if (!data || !window.LightweightCharts) return;
+
+    destroyMainAndSubCharts();
+
+    const w = els.chartMainWrap.clientWidth || 800;
+    const h = els.chartMainWrap.clientHeight || 380;
+    const mainChart = LightweightCharts.createChart(els.chartMain, baseChartOpts(w, h, data.is_intraday));
+    state.mainChart = mainChart;
+
+    const candleSeries = mainChart.addCandlestickSeries({
+      upColor: "#10b981",
+      downColor: "#f43f5e",
+      borderVisible: false,
+      wickUpColor: "#10b981",
+      wickDownColor: "#f43f5e",
+    });
+    candleSeries.setData(data.candles);
+    state.candleSeries = candleSeries;
+
+    if (state.overlays.has("TD") && Array.isArray(data.td_markers) && data.td_markers.length) {
+      candleSeries.setMarkers(data.td_markers);
+    }
+
+    const addLine = (pts, color, lineWidth = 1, lineStyle = 0) => {
+      if (!pts || !pts.length) return null;
+      const s = mainChart.addLineSeries({
+        color,
+        lineWidth,
+        lineStyle,
+        lastValueVisible: false,
+        priceLineVisible: false,
+      });
+      s.setData(pts);
+      return s;
+    };
+
+    if (state.overlays.has("GMMA") && data.gmma) {
+      GMMA_FAST_KEYS.forEach((k, idx) => addLine(data.gmma.fast?.[k], GMMA_FAST_COLORS[idx], 1));
+      GMMA_SLOW_KEYS.forEach((k, idx) => addLine(data.gmma.slow?.[k], GMMA_SLOW_COLORS[idx], 1));
+    }
+    if (state.overlays.has("EMA20")) {
+      addLine(data.overlays.EMA20, "#38bdf8", 1.7);
+      addLine(data.overlays.SMA200, "#facc15", 1.5, 2);
+    }
+    if (state.overlays.has("VWAP")) addLine(data.overlays.VWAP, "#e2e8f0", 1.3);
+    if (state.overlays.has("BOLL")) {
+      addLine(data.overlays.BB_UPPER, "#78909c", 1, 2);
+      addLine(data.overlays.BB_MID, "#78909c", 1, 1);
+      addLine(data.overlays.BB_LOWER, "#78909c", 1, 2);
+    }
+    if (state.overlays.has("ST")) {
+      addLine(data.overlays.SUPERTREND_BULL, "#10b981", 1.8);
+      addLine(data.overlays.SUPERTREND_BEAR, "#f43f5e", 1.8);
+    }
+
+    // Subpanes (VOL, MACD, KDJ, RSI)
+    const allCharts = [mainChart];
+    for (const subId of state.subplots) {
+      const box = document.createElement("div");
+      box.className = "subpane-box";
+      box.innerHTML = `<div class="subpane-legend">${subId}</div><div class="subpane-canvas"></div>`;
+      els.chartSubpanes.appendChild(box);
+      const legendEl = box.querySelector(".subpane-legend");
+      const canvasEl = box.querySelector(".subpane-canvas");
+
+      const subChart = LightweightCharts.createChart(canvasEl, {
+        ...baseChartOpts(w, 78, data.is_intraday),
+        timeScale: { borderColor: "#1c2433", timeVisible: data.is_intraday, visible: false, rightOffset: 16 },
+      });
+      state.subCharts.push(subChart);
+      allCharts.push(subChart);
+
+      const osc = data.oscillators || {};
+      const seriesRefs = {};
+      if (subId === "VOL") {
+        seriesRefs.vol = subChart.addHistogramSeries({ priceFormat: { type: "volume" }, priceLineVisible: false });
+        seriesRefs.vol.setData(data.volumes);
+        seriesRefs.ma5 = subChart.addLineSeries({ color: "#facc15", lineWidth: 1, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.ma5.setData(osc.VOL_MA5 || []);
+        seriesRefs.ma10 = subChart.addLineSeries({ color: "#c084fc", lineWidth: 1, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.ma10.setData(osc.VOL_MA10 || []);
+      } else if (subId === "MACD") {
+        seriesRefs.hist = subChart.addHistogramSeries({ priceLineVisible: false });
+        seriesRefs.hist.setData(osc.MACD_HIST || []);
+        seriesRefs.macd = subChart.addLineSeries({ color: "#38bdf8", lineWidth: 1.2, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.macd.setData(osc.MACD || []);
+        seriesRefs.sig = subChart.addLineSeries({ color: "#f59e0b", lineWidth: 1.2, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.sig.setData(osc.MACD_SIGNAL || []);
+      } else if (subId === "KDJ") {
+        seriesRefs.k = subChart.addLineSeries({ color: "#38bdf8", lineWidth: 1.1, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.k.setData(osc.KDJ_K || []);
+        seriesRefs.d = subChart.addLineSeries({ color: "#facc15", lineWidth: 1.1, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.d.setData(osc.KDJ_D || []);
+        seriesRefs.j = subChart.addLineSeries({ color: "#c084fc", lineWidth: 1.1, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.j.setData(osc.KDJ_J || []);
+      } else if (subId === "RSI") {
+        seriesRefs.rsi = subChart.addLineSeries({ color: "#c084fc", lineWidth: 1.3, lastValueVisible: false, priceLineVisible: false });
+        seriesRefs.rsi.setData(osc.RSI || []);
+        seriesRefs.rsi.createPriceLine({ price: 70, color: "#f43f5e", lineWidth: 1, lineStyle: 2 });
+        seriesRefs.rsi.createPriceLine({ price: 30, color: "#10b981", lineWidth: 1, lineStyle: 2 });
+      }
+      state.subSeriesInfo.push({ subId, legendEl, seriesRefs });
+    }
+
+    // Sync timeScale across main + subpanes & redraw canvas overlay
+    let syncing = false;
+    allCharts.forEach((src) => {
+      src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (src === mainChart) scheduleOverlayDraw();
+        if (!range || syncing) return;
+        syncing = true;
+        allCharts.forEach((dst) => {
+          if (dst !== src) dst.timeScale().setVisibleLogicalRange(range);
+        });
+        syncing = false;
+      });
+    });
+
+    const updateHudForBar = (idx) => {
+      const bar = data.candles[idx];
+      if (!bar) return;
+      const prev = data.candles[Math.max(0, idx - 1)] || bar;
+      const chg = prev.close ? ((bar.close - prev.close) / prev.close) * 100 : 0;
+      const sum = data.summary || {};
+      els.hudOhlcv.innerHTML =
+        `<strong>${data.symbol}</strong> · ${data.interval.toUpperCase()} · ${bar.time} ` +
+        `开 ${bar.open} 高 ${bar.high} 低 ${bar.low} 收 <strong class="${chg >= 0 ? "pos" : "neg"}">${bar.close} (${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%)</strong>`;
+
+      const ema20Val = data.overlays?.EMA20?.[idx]?.value ?? sum.ema20 ?? "-";
+      const vwapVal = data.overlays?.VWAP?.[idx]?.value ?? sum.vwap ?? "-";
+      const sma200Val = sum.sma200 ?? "-";
+      els.hudEmas.innerHTML =
+        `<span style="color:#facc15;">GMMA</span> · ` +
+        `<span style="color:#38bdf8;">EMA20 ${ema20Val}</span> · ` +
+        `<span style="color:#e2e8f0;">VWAP ${vwapVal}</span> · ` +
+        `<span style="color:#facc15;">200MA ${sma200Val}</span>`;
+
+      state.subSeriesInfo.forEach(({ subId, legendEl, seriesRefs }) => {
+        if (subId === "VOL") {
+          const v = data.volumes[idx]?.value ?? "-";
+          const m5 = data.oscillators?.VOL_MA5?.[idx]?.value;
+          legendEl.textContent = `VOL ${Number(v).toLocaleString()} | MA5 ${m5 ? Math.round(m5).toLocaleString() : "-"}`;
+        } else if (subId === "MACD") {
+          const m = data.oscillators?.MACD?.[idx]?.value ?? "-";
+          const s = data.oscillators?.MACD_SIGNAL?.[idx]?.value ?? "-";
+          const hVal = data.oscillators?.MACD_HIST?.[idx]?.value ?? "-";
+          legendEl.textContent = `MACD(12,26,9) DIF ${m}  DEA ${s}  HIST ${hVal}`;
+        } else if (subId === "KDJ") {
+          const k = data.oscillators?.KDJ_K?.[idx]?.value ?? "-";
+          const d = data.oscillators?.KDJ_D?.[idx]?.value ?? "-";
+          const j = data.oscillators?.KDJ_J?.[idx]?.value ?? "-";
+          legendEl.textContent = `KDJ(9,3,3) K ${k}  D ${d}  J ${j}`;
+        } else if (subId === "RSI") {
+          const r = data.oscillators?.RSI?.[idx]?.value ?? "-";
+          legendEl.textContent = `RSI(14) ${r}`;
+        }
+      });
+    };
+
+    const lastIdx = data.candles.length - 1;
+    updateHudForBar(lastIdx);
+
+    const timeIndexMap = new Map(data.candles.map((c, idx) => [c.time, idx]));
+    mainChart.subscribeCrosshairMove((param) => {
+      if (!param || !param.time) {
+        updateHudForBar(lastIdx);
+        return;
+      }
+      const idx = timeIndexMap.get(param.time);
+      if (idx !== undefined) updateHudForBar(idx);
+    });
+
+    setTimeout(scheduleOverlayDraw, 40);
+  }
+
+  function relayoutCharts() {
+    if (!state.mainChart) return;
+    const w = els.chartMainWrap.clientWidth;
+    const h = els.chartMainWrap.clientHeight;
+    if (w > 0 && h > 0) {
+      state.mainChart.applyOptions({ width: w, height: h });
+      state.subCharts.forEach((c) => c.applyOptions({ width: w }));
+      scheduleOverlayDraw();
+    }
+  }
+
+  function renderDecisionTrack(events) {
+    els.trackCountBadge.textContent = String(events.length);
+    const bulls = events.filter((e) => e.bias === "bull").length;
+    const bears = events.filter((e) => e.bias === "bear").length;
+    els.trackLegend.textContent = `总信号 ${events.length} · 看多 ${bulls} · 看空 ${bears}`;
+    if (!events.length) {
+      els.decisionTrackWrap.innerHTML = '<div class="empty-hint">近期 K 线暂无显著触发信号。</div>';
+      return;
+    }
+    els.decisionTrackWrap.innerHTML = [...events]
+      .reverse()
+      .map((ev) => {
+        const isTdHighlight = String(ev.kind || "").startsWith("td_a13") || String(ev.kind || "").startsWith("td_13");
+        return `
+        <div class="event-chip ${ev.bias} ${isTdHighlight ? "td-highlight" : ""}" title="${escapeHtml(ev.detail)}">
+          <span class="event-chip-time">${escapeHtml(ev.time_label)}</span>
+          <strong>${escapeHtml(ev.label)}</strong>
+          <span>@${ev.price}</span>
+        </div>`;
+      })
+      .join("");
+  }
+
+  function renderMatrixTable(rows) {
+    if (!rows || !rows.length) {
+      els.matrixTableWrap.innerHTML = '<div class="empty-hint">暂无指标明细</div>';
+      return;
+    }
+    const cols = Object.keys(rows[0]);
+    const head = cols.map((c) => `<th>${escapeHtml(c)}</th>`).join("");
+    const body = rows
+      .map((r) => `<tr>${cols.map((c) => `<td>${r[c] === null || r[c] === undefined ? "-" : escapeHtml(r[c])}</td>`).join("")}</tr>`)
+      .join("");
+    els.matrixTableWrap.innerHTML = `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+  }
+
+  function renderMiniChart(containerEl, payload) {
+    containerEl.innerHTML = "";
+    if (!payload || !payload.candles?.length || !window.LightweightCharts) {
+      containerEl.innerHTML = '<div class="empty-hint">暂无数据</div>';
+      return;
+    }
+    const isIntraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(payload.interval);
+    const mc = LightweightCharts.createChart(containerEl, {
+      width: containerEl.clientWidth || 340,
+      height: 105,
+      layout: { background: { color: "#131a28" }, textColor: "#7f8ea3", fontSize: 9 },
+      grid: { vertLines: { color: "#1c2433" }, horzLines: { color: "#1c2433" } },
+      timeScale: { borderColor: "#1c2433", timeVisible: isIntraday },
+      rightPriceScale: { borderColor: "#1c2433", minimumWidth: 48 },
+    });
+    state.miniCharts.push(mc);
+    const cs = mc.addCandlestickSeries({
+      upColor: "#10b981",
+      downColor: "#f43f5e",
+      borderVisible: false,
+      wickUpColor: "#10b981",
+      wickDownColor: "#f43f5e",
+    });
+    cs.setData(payload.candles);
+    if (payload.ema20?.length) {
+      mc.addLineSeries({ color: "#38bdf8", lineWidth: 1.2, lastValueVisible: false, priceLineVisible: false }).setData(payload.ema20);
+    }
+    if (payload.line2?.length) {
+      mc.addLineSeries({ color: "#facc15", lineWidth: 1.2, lineStyle: 2, lastValueVisible: false, priceLineVisible: false }).setData(payload.line2);
+    }
+    mc.timeScale().fitContent();
+  }
+
+  function renderTerminalBrief(brief) {
+    state.briefPayload = brief;
+    state.miniCharts.forEach((c) => c.remove());
+    state.miniCharts = [];
+
+    const sc = brief.scenario || {};
+    const bias = sc.bias || "neutral";
+    els.briefSymTitle.textContent = `${brief.symbol} · ${state.interval.toUpperCase()}`;
+    els.briefTime.textContent = brief.generated_at || "";
+    els.briefBiasPill.textContent = `${sc.direction_label || "中性"} ${sc.confidence || 50}%`;
+    els.briefBiasPill.className = `bias-pill ${bias}`;
+
+    els.briefNarrative.textContent = brief.narrative || "";
+    els.briefNarrative.className = `brief-narrative ${bias}`;
+    els.planStatusTag.textContent = sc.status || "READY";
+
+    const cells = [
+      ["预测方向", `${sc.direction_label || "-"} (${sc.confidence || 0}%)`, bias === "bull" ? "pos" : bias === "bear" ? "neg" : ""],
+      ["当前价", `${sc.entry ?? "-"}`, ""],
+      ["主目标 TP", `${sc.target ?? "-"}`, "pos"],
+      ["止损失效 SL", `${sc.stop ?? "-"}`, "neg"],
+      ["备用反向位", `${sc.alt_target ?? "-"}`, ""],
+      ["ATR(14)", `${sc.atr14 ?? "-"}`, ""],
+      ["盈亏比 R:R", `${sc.rr_ratio ?? "-"}R`, ""],
+      ["模型模式", `${brief.model_mode || "deterministic"}`, ""],
+    ];
+    els.planGrid.innerHTML = cells
+      .map(([k, v, cls]) => `<div class="plan-cell"><span>${k}</span><strong class="${cls}">${escapeHtml(v)}</strong></div>`)
+      .join("");
+
+    // 2 Mini Charts
+    const macro = brief.mini_charts?.macro;
+    const micro = brief.mini_charts?.micro;
+    if (macro) {
+      const mSum = macro.summary || {};
+      els.miniMacroTitle.textContent = `${macro.interval.toUpperCase()} 大周期结构 (EMA20 / ${macro.line2_label})`;
+      els.miniMacroPill.textContent = `${mSum.trend || "-"} ${mSum.score >= 0 ? "+" : ""}${mSum.score ?? 0}`;
+      els.miniMacroPill.className = `mini-pill ${mSum.score >= 15 ? "pos" : mSum.score <= -15 ? "neg" : ""}`;
+      renderMiniChart(els.miniChartMacro, macro);
+    }
+    if (micro) {
+      const uSum = micro.summary || {};
+      els.miniMicroTitle.textContent = `${micro.interval.toUpperCase()} 短周期节奏 (EMA20 / ${micro.line2_label})`;
+      els.miniMicroPill.textContent = `${uSum.trend || "-"} ${uSum.score >= 0 ? "+" : ""}${uSum.score ?? 0}`;
+      els.miniMicroPill.className = `mini-pill ${uSum.score >= 15 ? "pos" : uSum.score <= -15 ? "neg" : ""}`;
+      renderMiniChart(els.miniChartMicro, micro);
+    }
+
+    // Key Levels Strip
+    const kl = brief.key_levels_strip || {};
+    els.levelsStrip.innerHTML = [
+      ["1D 200MA", kl.sma200_1d],
+      ["1D EMA20", kl.ema20_1d],
+      ["4H EMA20", kl.ema20_4h],
+      ["1H EMA20", kl.ema20_1h],
+      ["ATR14", kl.atr14],
+    ]
+      .map(([k, v]) => `<span class="level-tag">${k}: <strong>${v ?? "-"}</strong></span>`)
+      .join("");
+
+    // 4 Sub-Agent Factor Cards
+    els.factorAgentsWrap.innerHTML = (brief.factor_agents || [])
+      .map(
+        (f) => `
+        <div class="factor-card">
+          <div class="factor-head">
+            <span class="factor-title">${escapeHtml(f.title)}</span>
+            <span class="bias-pill ${f.bias}">${escapeHtml(f.bias_label)}</span>
+          </div>
+          <div class="factor-bar-bg">
+            <div class="factor-bar-fill ${f.bias}" style="width:${f.confidence || 50}%;"></div>
+          </div>
+          <div class="factor-summary">${escapeHtml(f.summary)}</div>
+        </div>`
+      )
+      .join("");
+  }
+
+  async function refreshAll() {
+    const sym = state.symbol;
+    els.symbolInput.value = sym;
+    els.quickTickerSelect.value = [...els.quickTickerSelect.options].some((o) => o.value === sym) ? sym : "NVDA";
+    els.btSymbol.value = sym;
+    document.querySelectorAll("#interval-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.interval === state.interval));
+    els.chartLoading.classList.remove("hidden");
+
+    try {
+      const qs = new URLSearchParams({
+        symbol: sym,
+        period: state.period,
+        interval: state.interval,
+        prepost: state.prepost ? "true" : "false",
+      });
+      const briefQs = new URLSearchParams({
+        symbol: sym,
+        interval: state.interval,
+        prepost: state.prepost ? "true" : "false",
+      });
+      const [chartRes, briefRes] = await Promise.all([
+        fetch(`/api/chart-data?${qs.toString()}`),
+        fetch(`/api/terminal-brief?${briefQs.toString()}`),
+      ]);
+      if (!chartRes.ok) {
+        const err = await chartRes.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${chartRes.status}`);
+      }
+      const chartData = await chartRes.json();
+      state.chartPayload = chartData;
+
+      const sum = chartData.summary || {};
+      const sc = Number(sum.score || 0);
+      els.liveTickPrice.textContent = `${sum.close ?? "--"} (${sum.change_pct >= 0 ? "+" : ""}${sum.change_pct ?? 0}%)`;
+      els.hudScorePill.textContent = `评分 ${sc >= 0 ? "+" : ""}${sc} · ${sum.trend || ""}`;
+      els.hudScorePill.className = `hud-score-pill ${sc >= 15 ? "bull" : sc <= -15 ? "bear" : ""}`;
+      els.hudAtrPill.textContent = `ATR ${sum.atr14 ?? "-"}`;
+
+      renderCharts();
+      renderDecisionTrack(chartData.events || []);
+      renderMatrixTable(chartData.matrix);
+
+      if (briefRes.ok) {
+        const briefData = await briefRes.json();
+        renderTerminalBrief(briefData);
+      }
+    } catch (err) {
+      els.hudOhlcv.textContent = `加载失败: ${err.message}`;
+    } finally {
+      els.chartLoading.classList.add("hidden");
+    }
+  }
+
+  // Screener
+  async function runScreener() {
+    els.scrRunBtn.disabled = true;
+    els.scrStatus.textContent = "正在并发扫描美股标的...";
+    try {
+      const params = new URLSearchParams({
+        universe: els.scrUniverse.value,
+        strategy: els.scrStrategy.value,
+        symbols: els.scrSymbols.value.trim(),
+        expr: els.scrExpr.value.trim(),
+        top: "30",
+      });
+      const res = await fetch(`/api/screen?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      els.scrStatus.textContent = `扫描 ${data.scanned} 只标的，命中 ${data.matched} 只（点击行切换主图）。`;
+      const rows = data.results || [];
+      if (!rows.length) {
+        els.scrTableWrap.innerHTML = '<div class="empty-hint">无匹配标的。</div>';
+        return;
+      }
+      els.scrTableWrap.innerHTML = `
+        <table>
+          <thead><tr><th>代码</th><th>现价</th><th>涨跌%</th><th>评分</th><th>趋势</th><th>RSI14</th><th>MACD</th><th>SuperTrend</th><th>量比</th><th>收口</th></tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `<tr class="clickable-row" data-symbol="${escapeHtml(r.symbol)}">
+                <td><strong>${escapeHtml(r.symbol)}</strong></td><td>${r.close}</td>
+                <td class="${r.change_pct >= 0 ? "pos" : "neg"}">${r.change_pct >= 0 ? "+" : ""}${r.change_pct}%</td>
+                <td class="${r.score >= 15 ? "pos" : r.score <= -15 ? "neg" : ""}">${r.score >= 0 ? "+" : ""}${r.score}</td>
+                <td>${escapeHtml(r.trend)}</td><td>${r.rsi14 ?? "-"}</td><td>${escapeHtml(r.macd_status)}</td>
+                <td>${escapeHtml(r.supertrend_dir)}</td><td>${r.vol_ratio ?? "-"}</td><td>${r.bb_squeeze ? "Yes" : "No"}</td>
+              </tr>`
+            )
+            .join("")}</tbody>
+        </table>`;
+    } catch (err) {
+      els.scrStatus.textContent = `选股失败: ${err.message}`;
+    } finally {
+      els.scrRunBtn.disabled = false;
+    }
+  }
+
+  // Backtest
+  async function runBacktest() {
+    els.btRunBtn.disabled = true;
+    els.btChartWrap.innerHTML = '<div class="empty-hint">正在运行策略回测...</div>';
+    try {
+      const res = await fetch("/api/backtest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symbol: els.btSymbol.value.trim().toUpperCase() || state.symbol,
+          strategy: els.btStrategy.value,
+          period: els.btPeriod.value,
+          interval: "1d",
+          cash: Number(els.btCash.value) || 10000,
+          commission: Number(els.btComm.value) || 0.001,
+          optimize: els.btOptimize.checked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      const m = data.metrics;
+      els.btMetricsGrid.innerHTML = [
+        ["策略总收益", `${m.return_pct >= 0 ? "+" : ""}${m.return_pct}%`, m.return_pct >= 0 ? "pos" : "neg"],
+        ["买入持有", `${m.buy_hold_pct >= 0 ? "+" : ""}${m.buy_hold_pct}%`, ""],
+        ["超额收益", `${m.excess_return_pct >= 0 ? "+" : ""}${m.excess_return_pct}%`, m.excess_return_pct >= 0 ? "pos" : "neg"],
+        ["最大回撤", `${m.max_drawdown_pct}%`, "neg"],
+        ["夏普比率", `${m.sharpe_ratio}`, ""],
+        ["胜率 / 盈亏比", `${m.win_rate_pct}% / ${m.profit_factor}`, ""],
+        ["交易次数", `${m.trades}`, ""],
+        ["期末净值", `$${Number(m.final_equity).toLocaleString()}`, ""],
+      ]
+        .map(([k, v, cls]) => `<div class="diag-box"><div class="diag-k">${k}</div><div class="diag-v ${cls}">${escapeHtml(v)}</div></div>`)
+        .join("");
+
+      const s = data.series;
+      if (s && window.Plotly) {
+        els.btChartWrap.innerHTML = '<div id="bt-plotly-div" style="width:100%;height:260px;"></div>';
+        window.Plotly.newPlot(
+          "bt-plotly-div",
+          [
+            { x: s.dates, y: s.equity, name: `策略 (${data.strategy})`, type: "scatter", line: { color: "#10b981", width: 2 } },
+            { x: s.dates, y: s.buy_hold, name: "Buy & Hold", type: "scatter", line: { color: "#7f8ea3", dash: "dash" } },
+            { x: s.dates, y: s.drawdown, name: "回撤 %", type: "scatter", fill: "tozeroy", yaxis: "y2", line: { color: "#f43f5e", width: 1 } },
+          ],
+          {
+            template: "plotly_dark",
+            paper_bgcolor: "#0c1018",
+            plot_bgcolor: "#111622",
+            margin: { l: 48, r: 30, t: 26, b: 30 },
+            yaxis: { title: "净值 ($)", domain: [0.34, 1] },
+            yaxis2: { title: "回撤 %", domain: [0, 0.26] },
+            legend: { orientation: "h", y: 1.15 },
+          },
+          { responsive: true }
+        );
+      }
+    } catch (err) {
+      els.btChartWrap.innerHTML = `<div class="empty-hint neg">回测失败: ${escapeHtml(err.message)}</div>`;
+    } finally {
+      els.btRunBtn.disabled = false;
+    }
+  }
+
+  // Alerts
+  async function loadAlerts() {
+    try {
+      const res = await fetch("/api/alerts");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (els.alCondition.options.length === 0 && Array.isArray(data.supported_conditions)) {
+        els.alCondition.innerHTML = data.supported_conditions.map((c) => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+      }
+      const sched = data.scheduler || {};
+      els.alSchedEnabled.checked = Boolean(sched.enabled);
+      if (sched.interval_minutes) els.alSchedInterval.value = String(sched.interval_minutes);
+      els.alSchedStatus.textContent = sched.last_run_utc ? `上次检查: ${sched.last_run_utc}` : "尚未自动检查";
+
+      const rules = data.config?.rules || [];
+      els.alRulesWrap.innerHTML = rules.length
+        ? `<table><thead><tr><th>代码</th><th>周期</th><th>条件</th><th>阈值</th><th>操作</th></tr></thead><tbody>${rules
+            .map(
+              (r) => `<tr><td><strong>${escapeHtml(r.symbol)}</strong></td><td>${escapeHtml(r.interval)}</td><td><code>${escapeHtml(r.condition)}</code></td><td>${r.threshold ?? "-"}</td><td><button type="button" class="btn btn-danger btn-sm del-rule-btn" data-id="${escapeHtml(r.id)}">删</button></td></tr>`
+            )
+            .join("")}</tbody></table>`
+        : '<div class="empty-hint">暂无预警规则</div>';
+
+      const notifs = data.notifications || [];
+      state.unreadAlerts = notifs.length;
+      els.bellBadge.textContent = String(state.unreadAlerts);
+      els.bellBadge.classList.toggle("hidden", state.unreadAlerts === 0);
+      els.alNotifsWrap.innerHTML = notifs.length
+        ? `<table><thead><tr><th>时间</th><th>代码</th><th>原因</th><th>现价</th></tr></thead><tbody>${notifs
+            .map((n) => `<tr><td>${escapeHtml(n.notified_at_utc || "")}</td><td><strong>${escapeHtml(n.symbol)}</strong></td><td>${escapeHtml(n.reason)}</td><td>${n.close ?? "-"}</td></tr>`)
+            .join("")}</tbody></table>`
+        : '<div class="empty-hint">暂无触发记录</div>';
+    } catch (_) {}
+  }
+
+  // LLM & DataSource Settings
+  function localModelMeta(provider, modelId) {
+    const key = `${provider}:${els.cfgCliPath.value.trim()}`;
+    const data = state.localModelsCache[key];
+    const models = Array.isArray(data?.models) ? data.models : [];
+    return models.find((m) => m?.id === modelId) || null;
+  }
+
+  function renderEffortOptions(efforts) {
+    const select = els.cfgEffort;
+    if (!select) return;
+    const allowed = Array.isArray(efforts) && efforts.length
+      ? EFFORT_OPTIONS.filter(([value]) => efforts.includes(value))
+      : EFFORT_OPTIONS;
+    const options = allowed.length ? allowed : EFFORT_OPTIONS;
+    const current = select.value;
+    select.innerHTML = options.map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+    const values = options.map(([value]) => value);
+    select.value = values.includes(current) ? current : values.includes("medium") ? "medium" : values[0];
+  }
+
+  function syncEffortField(provider, modelMeta) {
+    const isCodex = provider === "codex";
+    const isAntigravity = provider === "antigravity";
+    els.cfgEffortRow.classList.toggle("hidden", !isCodex);
+    els.cfgEffortHint.classList.toggle("hidden", !isAntigravity);
+    if (isAntigravity) {
+      els.cfgEffortHint.textContent = "Antigravity 的思考等级由所选模型型号决定，无需单独设置推理强度";
+    }
+    if (isCodex) renderEffortOptions(modelMeta?.efforts);
+  }
+
+  function populateLocalModelSelect(provider, cliPath) {
+    const select = els.cfgLocalModelSelect;
+    if (!select) return;
+    const key = `${provider}:${cliPath || ""}`;
+    const data = state.localModelsCache[key];
+    const models = Array.isArray(data?.models) ? data.models : [];
+    const currentModel = els.cfgModel.value.trim();
+
+    select.innerHTML = "";
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = "使用 CLI 内置默认模型";
+    select.appendChild(defaultOpt);
+
+    if (state.localModelsLoading && !data) {
+      const loadingOpt = document.createElement("option");
+      loadingOpt.value = "__loading__";
+      loadingOpt.disabled = true;
+      loadingOpt.textContent = "正在读取本机可用模型...";
+      select.appendChild(loadingOpt);
+      if (currentModel && !state.localModelCustomMode) {
+        const currentOpt = document.createElement("option");
+        currentOpt.value = currentModel;
+        currentOpt.textContent = currentModel;
+        select.appendChild(currentOpt);
+      }
+    } else if (data?.error && models.length === 0) {
+      const errOpt = document.createElement("option");
+      errOpt.value = "__error__";
+      errOpt.disabled = true;
+      errOpt.textContent = `列表读取失败: ${data.error}`;
+      select.appendChild(errOpt);
+    }
+
+    const modelIds = new Set();
+    for (const m of models) {
+      if (!m?.id) continue;
+      modelIds.add(m.id);
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      const label = m.label || m.id;
+      const idSuffix = label !== m.id ? ` (${m.id})` : "";
+      const defaultSuffix = m.id === data?.default_model ? " · 本机默认" : "";
+      opt.textContent = `${label}${idSuffix}${defaultSuffix}`;
+      if (m.description) opt.title = m.description;
+      select.appendChild(opt);
+    }
+
+    const customOpt = document.createElement("option");
+    customOpt.value = "__custom__";
+    customOpt.textContent = "手动输入自定义型号...";
+    select.appendChild(customOpt);
+
+    const useCustom = state.localModelCustomMode || (Boolean(data) && Boolean(currentModel) && !modelIds.has(currentModel));
+    if (useCustom) {
+      select.value = "__custom__";
+      els.cfgModelRow?.classList.remove("hidden");
+    } else {
+      select.value = currentModel || "";
+      els.cfgModelRow?.classList.add("hidden");
+    }
+  }
+
+  async function loadLocalModels(provider, { refresh = false } = {}) {
+    if (!LOCAL_AGENT_NAMES[provider]) return;
+    const cliPath = els.cfgCliPath.value.trim();
+    const key = `${provider}:${cliPath}`;
+    const reqId = ++state.localModelsRequestId;
+    if (!refresh && state.localModelsCache[key]) {
+      state.localModelsLoading = false;
+      if (els.cfgModelsRefresh) els.cfgModelsRefresh.disabled = false;
+      populateLocalModelSelect(provider, cliPath);
+      syncEffortField(provider, localModelMeta(provider, els.cfgModel.value));
+      return;
+    }
+
+    state.localModelsLoading = true;
+    if (els.cfgModelsRefresh) els.cfgModelsRefresh.disabled = true;
+    populateLocalModelSelect(provider, cliPath);
+
+    try {
+      const qs = new URLSearchParams({
+        provider,
+        cli_path: cliPath,
+        refresh: refresh ? "true" : "false",
+      });
+      const res = await fetch(`/api/llm/models?${qs.toString()}`);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
+      if (reqId !== state.localModelsRequestId) return;
+      state.localModelsCache[key] = data;
+    } catch (err) {
+      if (reqId !== state.localModelsRequestId) return;
+      state.localModelsCache[key] = {
+        provider,
+        available: false,
+        binary: "",
+        default_model: "",
+        models: [],
+        error: err?.message || "加载模型列表失败",
+      };
+    } finally {
+      if (reqId === state.localModelsRequestId) {
+        state.localModelsLoading = false;
+        if (els.cfgModelsRefresh) els.cfgModelsRefresh.disabled = false;
+        if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
+          syncLlmForm();
+        }
+      }
+    }
+  }
+
+  function syncLlmForm() {
+    const provider = els.cfgProvider.value;
+    const name = LOCAL_AGENT_NAMES[provider];
+    document.querySelectorAll("[data-cfg-local]").forEach((el) => el.classList.toggle("hidden", !name));
+    document.querySelectorAll("[data-cfg-http]").forEach((el) => el.classList.toggle("hidden", Boolean(name)));
+    els.cfgChartRow.classList.toggle("hidden", provider !== "codex");
+    els.cfgModel.placeholder = name ? "留空使用 CLI 默认模型" : HTTP_MODEL_PLACEHOLDER;
+    if (!name) {
+      els.cfgModelRow?.classList.remove("hidden");
+      syncEffortField(provider);
+      return;
+    }
+
+    const path = els.cfgCliPath.value.trim();
+    const saved = state.llmConfig;
+    const savedPath = saved?.provider === provider ? saved.cli_path : "";
+    const tested = state.testedCli;
+    const cachedModels = state.localModelsCache[`${provider}:${path}`];
+    let agent = null;
+    if (tested?.provider === provider && tested.path === path) {
+      agent = tested.agent;
+    } else if (path === savedPath) {
+      agent = saved?.detected_agents?.[provider];
+    } else if (cachedModels) {
+      agent = { available: Boolean(cachedModels.available), path: cachedModels.binary };
+    }
+    const detected = Boolean(agent?.available);
+    els.cfgCliStatus.classList.toggle("detected", detected);
+    els.cfgCliStatus.classList.toggle("error", Boolean(agent) && !detected);
+    els.cfgCliStatus.textContent = agent
+      ? detected ? `已检测到 ${name} · ${agent.path}` : `未检测到 ${name}。可手动填写 CLI 路径。`
+      : `${name} · 点击「测试连接」检查当前路径。`;
+    populateLocalModelSelect(provider, path);
+    syncEffortField(provider, localModelMeta(provider, els.cfgModel.value));
+  }
+
+  function applyLlmStatus(cfg) {
+    state.llmConfig = cfg;
+    state.testedCli = null;
+    state.localModelCustomMode = false;
+    els.cfgProvider.value = cfg.provider || "openai";
+    state.llmFormProvider = els.cfgProvider.value;
+    els.cfgModel.value = cfg.model || "";
+    els.cfgBaseUrl.value = cfg.base_url || "";
+    els.cfgCliPath.value = cfg.cli_path || "";
+    els.cfgEffort.value = cfg.effort || "medium";
+    if (!els.cfgEffort.value) els.cfgEffort.value = "medium";
+    els.cfgAttachChart.checked = Boolean(cfg.attach_chart);
+    els.cfgKeyHint.textContent = cfg.api_key_configured ? "(已配置)" : "(未配置)";
+    els.llmBadge.textContent = cfg.ready ? cfg.display_label : "规则模式";
+    els.llmBadge.className = `llm-pill ${cfg.ready ? "online" : "offline"}`;
+    syncLlmForm();
+    if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
+      loadLocalModels(els.cfgProvider.value);
+    }
+  }
+
+  async function loadLlmStatus() {
+    try {
+      const res = await fetch("/api/llm/config");
+      if (!res.ok) return;
+      applyLlmStatus(await res.json());
+    } catch (_) {}
+  }
+
+  async function loadDataSourceStatus() {
+    try {
+      const res = await fetch("/api/data-source/config");
+      if (!res.ok) return;
+      const ds = await res.json();
+      els.dsSource.value = ds.source || "auto";
+      els.dsFeed.value = ds.alpaca_feed || "iex";
+      els.dsKeyHint.textContent = ds.alpaca_configured ? `(已配置 ${ds.alpaca_key_preview})` : "(未配置)";
+      els.datasourceBtn.textContent = ds.alpaca_configured && ds.source !== "yfinance" ? `Alpaca(${ds.alpaca_feed.toUpperCase()})` : "Yahoo";
+    } catch (_) {}
+  }
+
+  // Agent Chat
+  function appendChatMessage(role, initialText = "", { scroll = true } = {}) {
+    const empty = els.chatMessages.querySelector(".chat-empty");
+    if (empty) empty.remove();
+    const bubble = document.createElement("div");
+    bubble.className = `msg-bubble ${role === "user" ? "msg-user" : "msg-ai"}`;
+    let stepsEl = null;
+    let mdEl = null;
+    if (role === "user") {
+      bubble.textContent = initialText;
+    } else {
+      stepsEl = document.createElement("div");
+      stepsEl.className = "step-badges";
+      mdEl = document.createElement("div");
+      mdEl.className = "md-body";
+      mdEl.innerHTML = '<span style="color:#7f8ea3;">正在调用量化工具并思考...</span>';
+      bubble.appendChild(stepsEl);
+      bubble.appendChild(mdEl);
+    }
+    els.chatMessages.appendChild(bubble);
+    if (scroll) els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+    return { stepsEl, mdEl, rawText: "" };
+  }
+
+  // US trading-day chat windows
+  function formatChatSessionLabel(session) {
+    const count = Number(session?.message_count || 0);
+    const prefix = session?.is_current ? "美股今日 · " : "";
+    return `${session?.trading_date || ""} (${prefix}${count}条)`;
+  }
+
+  function renderChatSessionSelect() {
+    const select = els.chatSessionSelect;
+    if (!select) return;
+    const active = state.activeTradingDate;
+    const options = [...state.chatSessions];
+    if (active && !options.some((s) => s.trading_date === active)) {
+      options.push({
+        trading_date: active,
+        message_count: 0,
+        symbols: [],
+        is_current: active === state.currentUsTradingDate,
+      });
+    }
+    select.innerHTML = options
+      .map((s) => `<option value="${escapeHtml(s.trading_date)}">${escapeHtml(formatChatSessionLabel(s))}</option>`)
+      .join("");
+    if (active) select.value = active;
+    if (els.chatDatePicker && active) els.chatDatePicker.value = active;
+  }
+
+  function updateChatSessionMeta() {
+    if (!els.chatSessionMeta) return;
+    const active = state.activeTradingDate || state.currentUsTradingDate;
+    if (!active) {
+      els.chatSessionMeta.textContent = "正在加载美股交易日窗口...";
+      return;
+    }
+    const session = state.chatSessions.find((s) => s.trading_date === active);
+    const symbols = session?.symbols?.length ? session.symbols.join(" / ") : "暂无标的";
+    const count = session?.message_count ?? 0;
+    const suffix = active === state.currentUsTradingDate ? " · 美股今日" : "";
+    els.chatSessionMeta.textContent = `美东交易日 ${active}${suffix} · ${symbols} · ${count} 条消息`;
+  }
+
+  function renderChatHistory(messages) {
+    els.chatMessages.innerHTML = "";
+    const list = Array.isArray(messages) ? messages : [];
+    if (!list.length) {
+      els.chatMessages.innerHTML = CHAT_WELCOME_HTML;
+      return;
+    }
+    for (const message of list) {
+      if (!message || !message.role) continue;
+      if (message.role === "user") {
+        appendChatMessage("user", message.content || "", { scroll: false });
+        continue;
+      }
+      const ai = appendChatMessage("ai", "", { scroll: false });
+      (Array.isArray(message.steps) ? message.steps : []).forEach((text) => {
+        const pill = document.createElement("div");
+        pill.className = "step-pill";
+        pill.textContent = `⚙ ${text}`;
+        ai.stepsEl.appendChild(pill);
+      });
+      ai.rawText = message.content || "";
+      ai.mdEl.innerHTML = renderMarkdown(ai.rawText);
+    }
+    els.chatMessages.scrollTop = els.chatMessages.scrollHeight;
+  }
+
+  async function loadChatSession(date) {
+    if (!date || state.streaming) return;
+    try {
+      const res = await fetch(`/api/agent/sessions/${encodeURIComponent(date)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (state.streaming) return;
+      state.activeTradingDate = data.trading_date || date;
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      state.chatHistory = messages
+        .filter((m) => m && (m.role === "user" || m.role === "assistant"))
+        .map((m) => ({ role: m.role, content: m.content || "" }));
+      renderChatHistory(messages);
+      renderChatSessionSelect();
+      updateChatSessionMeta();
+    } catch (err) {
+      els.chatSessionMeta.textContent = `交易日窗口加载失败: ${err.message}`;
+    }
+  }
+
+  async function loadChatSessions({ keepCurrent = false } = {}) {
+    try {
+      const res = await fetch("/api/agent/sessions");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.currentUsTradingDate = data.current_trading_date || "";
+      state.chatSessions = Array.isArray(data.sessions) ? data.sessions : [];
+      if (keepCurrent && state.activeTradingDate) {
+        renderChatSessionSelect();
+        updateChatSessionMeta();
+        return;
+      }
+      const target = state.currentUsTradingDate || state.chatSessions[0]?.trading_date || "";
+      await loadChatSession(target);
+    } catch (_) {}
+  }
+
+  async function switchChatSession(date) {
+    if (!date) return;
+    if (state.streaming) {
+      renderChatSessionSelect();
+      return;
+    }
+    await loadChatSession(date);
+  }
+
+  async function sendAgentQuery(text) {
+    const msg = text.trim();
+    if (!msg || state.streaming) return;
+    state.streaming = true;
+    els.chatSendBtn.disabled = true;
+    appendChatMessage("user", msg, { scroll: false });
+    const ai = appendChatMessage("ai");
+    const historyToSend = state.chatHistory.slice(-6);
+    state.chatHistory.push({ role: "user", content: msg });
+    const tradingDate = state.activeTradingDate || state.currentUsTradingDate || null;
+
+    try {
+      const res = await fetch("/api/agent/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: msg,
+          history: historyToSend,
+          symbol: state.symbol,
+          period: state.period,
+          interval: state.interval,
+          trading_date: tradingDate,
+        }),
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let currentEvent = "message";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const rawLine of lines) {
+          const line = rawLine.trimEnd();
+          if (line.startsWith("event:")) currentEvent = line.slice(6).trim();
+          else if (line.startsWith("data:")) {
+            try {
+              const payload = JSON.parse(line.slice(5).trim());
+              if (currentEvent === "step" && payload.text) {
+                const pill = document.createElement("div");
+                pill.className = "step-pill";
+                pill.textContent = `⚙ ${payload.text}`;
+                ai.stepsEl.appendChild(pill);
+              } else if (currentEvent === "delta" && payload.text) {
+                ai.rawText += payload.text;
+                ai.mdEl.innerHTML = renderMarkdown(ai.rawText);
+              } else if (currentEvent === "done" && payload.trading_date) {
+                state.activeTradingDate = payload.trading_date;
+              }
+            } catch (_) {}
+          }
+        }
+      }
+      if (ai.rawText) state.chatHistory.push({ role: "assistant", content: ai.rawText });
+    } catch (err) {
+      ai.mdEl.innerHTML = `<span class="neg">请求失败: ${escapeHtml(err.message)}</span>`;
+    } finally {
+      state.streaming = false;
+      els.chatSendBtn.disabled = false;
+      await loadChatSessions({ keepCurrent: true });
+    }
+  }
+
+  // Event Bindings
+  els.symbolForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const sym = els.symbolInput.value.trim().toUpperCase();
+    if (sym) {
+      state.symbol = sym;
+      refreshAll();
+    }
+  });
+  els.quickTickerSelect.addEventListener("change", () => {
+    state.symbol = els.quickTickerSelect.value;
+    refreshAll();
+  });
+  els.intervalPills.addEventListener("click", (e) => {
+    const btn = e.target.closest(".pill");
+    if (!btn) return;
+    state.interval = btn.dataset.interval;
+    refreshAll();
+  });
+  els.periodSelect.addEventListener("change", () => {
+    state.period = els.periodSelect.value;
+    refreshAll();
+  });
+  els.prepostToggle.addEventListener("change", () => {
+    state.prepost = els.prepostToggle.checked;
+    refreshAll();
+  });
+  els.autoRefreshSelect.addEventListener("change", () => {
+    if (state.autoRefreshTimer) clearInterval(state.autoRefreshTimer);
+    state.autoRefreshSec = Number(els.autoRefreshSelect.value) || 0;
+    if (state.autoRefreshSec > 0) {
+      state.autoRefreshTimer = setInterval(refreshAll, state.autoRefreshSec * 1000);
+    }
+  });
+  els.refreshBtn.addEventListener("click", refreshAll);
+  els.refreshBriefBtn.addEventListener("click", refreshAll);
+
+  els.overlayToggles.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-ind]");
+    if (!btn) return;
+    const id = btn.dataset.ind;
+    if (state.overlays.has(id)) state.overlays.delete(id);
+    else state.overlays.add(id);
+    btn.classList.toggle("active", state.overlays.has(id));
+    renderCharts();
+  });
+
+  els.subplotToggles.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sub]");
+    if (!btn) return;
+    const id = btn.dataset.sub;
+    if (state.subplots.has(id)) state.subplots.delete(id);
+    else state.subplots.add(id);
+    btn.classList.toggle("active", state.subplots.has(id));
+    renderCharts();
+  });
+
+  document.querySelectorAll(".dock-tab").forEach((btn) =>
+    btn.addEventListener("click", () => switchDockTab(btn.dataset.tab))
+  );
+  els.dockExpandBtn.addEventListener("click", () => {
+    const exp = els.bottomDock.classList.toggle("expanded");
+    els.dockExpandBtn.textContent = exp ? "收起" : "展开";
+    setTimeout(relayoutCharts, 200);
+  });
+
+  document.querySelectorAll(".sb-tab").forEach((btn) =>
+    btn.addEventListener("click", () => switchSidebarTab(btn.dataset.sb))
+  );
+
+  els.upgradeAiBtn.addEventListener("click", () => {
+    switchSidebarTab("chat");
+    sendAgentQuery(
+      `请对 ${state.symbol} (${state.interval}) 做深度多周期共振与价格行为推演，结合 GMMA、VRVP、供需区和 ATR(14) 给出操作剧本与止损风控。`
+    );
+  });
+
+  els.bellBtn.addEventListener("click", () => {
+    switchDockTab("alerts");
+    loadAlerts();
+  });
+
+  els.scrRunBtn.addEventListener("click", runScreener);
+  els.scrTableWrap.addEventListener("click", (e) => {
+    const row = e.target.closest("tr.clickable-row");
+    if (!row?.dataset.symbol) return;
+    state.symbol = row.dataset.symbol;
+    refreshAll();
+  });
+
+  els.btRunBtn.addEventListener("click", runBacktest);
+
+  async function updateScheduler() {
+    await fetch("/api/alerts/scheduler", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        enabled: els.alSchedEnabled.checked,
+        interval_minutes: Number(els.alSchedInterval.value) || 15,
+      }),
+    });
+    loadAlerts();
+  }
+  els.alSchedEnabled.addEventListener("change", updateScheduler);
+  els.alSchedInterval.addEventListener("change", updateScheduler);
+  els.alCheckNowBtn.addEventListener("click", async () => {
+    els.alCheckNowBtn.disabled = true;
+    await fetch("/api/alerts/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: true }),
+    });
+    await loadAlerts();
+    els.alCheckNowBtn.disabled = false;
+  });
+  els.alClearNotifBtn.addEventListener("click", async () => {
+    await fetch("/api/alerts/notifications/clear", { method: "POST" });
+    await loadAlerts();
+  });
+  els.alAddForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const res = await fetch("/api/alerts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        symbol: els.alSymbol.value.trim().toUpperCase(),
+        condition: els.alCondition.value,
+        threshold: els.alThreshold.value === "" ? null : Number(els.alThreshold.value),
+        interval: els.alInterval.value,
+        note: els.alNote.value.trim(),
+      }),
+    });
+    if (res.ok) {
+      els.alNote.value = "";
+      await loadAlerts();
+    }
+  });
+  els.alRulesWrap.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".del-rule-btn");
+    if (!btn) return;
+    await fetch(`/api/alerts/${encodeURIComponent(btn.dataset.id)}`, { method: "DELETE" });
+    await loadAlerts();
+  });
+
+  els.chatForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const txt = els.chatInput.value;
+    els.chatInput.value = "";
+    sendAgentQuery(txt);
+  });
+  els.chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      const txt = els.chatInput.value;
+      els.chatInput.value = "";
+      sendAgentQuery(txt);
+    }
+  });
+  els.chatMessages.addEventListener("click", (e) => {
+    const chip = e.target.closest(".prompt-chip");
+    if (chip?.dataset.prompt) sendAgentQuery(chip.dataset.prompt);
+  });
+  els.chatSessionSelect?.addEventListener("change", () => {
+    switchChatSession(els.chatSessionSelect.value);
+  });
+  els.chatDatePicker?.addEventListener("change", () => {
+    switchChatSession(els.chatDatePicker.value);
+  });
+  els.chatTodayBtn?.addEventListener("click", () => {
+    if (state.streaming) return;
+    state.activeTradingDate = state.currentUsTradingDate;
+    loadChatSessions();
+  });
+  els.clearChatBtn.addEventListener("click", async () => {
+    if (state.streaming) return;
+    const date = state.activeTradingDate;
+    if (!date) return;
+    try {
+      await fetch(`/api/agent/sessions/${encodeURIComponent(date)}`, { method: "DELETE" });
+    } catch (_) {}
+    state.chatHistory = [];
+    renderChatHistory([]);
+    await loadChatSessions({ keepCurrent: true });
+  });
+
+  // Modal Tabs & Forms
+  function setLlmFeedback(message, isError = false) {
+    els.cfgFeedback.textContent = message;
+    els.cfgFeedback.classList.toggle("error", isError);
+  }
+
+  function openModal(tabName = "llm") {
+    document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.modalTab === tabName));
+    els.llmConfigForm.classList.toggle("hidden", tabName !== "llm");
+    els.dsConfigForm.classList.toggle("hidden", tabName !== "datasource");
+    setLlmFeedback("");
+    els.dsFeedback.textContent = "";
+    els.settingsModal.classList.remove("hidden");
+    if (tabName === "llm") {
+      syncLlmForm();
+      if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
+        loadLocalModels(els.cfgProvider.value);
+      }
+    }
+  }
+  document.querySelectorAll(".modal-tab-btn").forEach((btn) =>
+    btn.addEventListener("click", () => openModal(btn.dataset.modalTab))
+  );
+  els.settingsBtn.addEventListener("click", () => openModal("llm"));
+  els.datasourceBtn.addEventListener("click", () => openModal("datasource"));
+  els.modalCloseBtn.addEventListener("click", () => els.settingsModal.classList.add("hidden"));
+  els.settingsModal.addEventListener("click", (e) => {
+    if (e.target === els.settingsModal) els.settingsModal.classList.add("hidden");
+  });
+
+  function changeLlmProvider(provider) {
+    const oldProvider = state.llmFormProvider;
+    const saved = state.llmConfig?.provider === provider ? state.llmConfig : null;
+    if (oldProvider !== provider && (LOCAL_AGENT_NAMES[oldProvider] || LOCAL_AGENT_NAMES[provider])) {
+      els.cfgModel.value = saved?.model || "";
+      els.cfgCliPath.value = saved?.cli_path || "";
+      els.cfgEffort.value = saved?.effort || "medium";
+      if (!els.cfgEffort.value) els.cfgEffort.value = "medium";
+      els.cfgAttachChart.checked = Boolean(saved?.attach_chart);
+    }
+    state.llmFormProvider = provider;
+    state.localModelCustomMode = false;
+    setLlmFeedback("");
+    syncLlmForm();
+    if (LOCAL_AGENT_NAMES[provider]) {
+      loadLocalModels(provider);
+    }
+  }
+
+  els.cfgProvider.addEventListener("change", () => changeLlmProvider(els.cfgProvider.value));
+  els.cfgCliPath.addEventListener("input", syncLlmForm);
+  els.cfgModel.addEventListener("input", () => {
+    syncEffortField(els.cfgProvider.value, localModelMeta(els.cfgProvider.value, els.cfgModel.value));
+  });
+  els.cfgLocalModelSelect?.addEventListener("change", () => {
+    const val = els.cfgLocalModelSelect.value;
+    if (val === "__custom__") {
+      state.localModelCustomMode = true;
+      els.cfgModelRow?.classList.remove("hidden");
+      els.cfgModel.focus();
+    } else {
+      state.localModelCustomMode = false;
+      els.cfgModel.value = val;
+      els.cfgModelRow?.classList.add("hidden");
+    }
+    syncEffortField(els.cfgProvider.value, localModelMeta(els.cfgProvider.value, els.cfgModel.value));
+  });
+  els.cfgModelsRefresh?.addEventListener("click", () => {
+    if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
+      loadLocalModels(els.cfgProvider.value, { refresh: true });
+    }
+  });
+  document.querySelectorAll(".preset-btn").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      els.cfgProvider.value = btn.dataset.provider;
+      state.localModelCustomMode = false;
+      changeLlmProvider(btn.dataset.provider);
+      els.cfgModel.value = btn.dataset.model;
+      els.cfgBaseUrl.value = btn.dataset.base;
+      syncLlmForm();
+    })
+  );
+
+  function llmFormPayload(clearKey = false) {
+    const provider = els.cfgProvider.value;
+    const isLocal = Boolean(LOCAL_AGENT_NAMES[provider]);
+    return {
+      provider,
+      api_key: clearKey || isLocal ? "" : els.cfgApiKey.value,
+      model: els.cfgModel.value,
+      base_url: isLocal ? "" : els.cfgBaseUrl.value,
+      cli_path: isLocal ? els.cfgCliPath.value.trim() : "",
+      effort: provider === "codex" ? els.cfgEffort.value : "",
+      attach_chart: provider === "codex" && els.cfgAttachChart.checked,
+      clear_api_key: clearKey,
+    };
+  }
+
+  async function submitLlmForm(endpoint, payload) {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function saveLlmConfig(clearKey = false) {
+    setLlmFeedback("保存中...");
+    try {
+      const cfg = await submitLlmForm("/api/llm/config", llmFormPayload(clearKey));
+      els.cfgApiKey.value = "";
+      applyLlmStatus(cfg);
+      setLlmFeedback(clearKey ? "已切回离线规则模式。" : "已保存并立即生效！");
+      await refreshAll();
+    } catch (err) {
+      setLlmFeedback(`保存失败 · ${err.message}`, true);
+    }
+  }
+  els.llmConfigForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    saveLlmConfig(false);
+  });
+  els.cfgClearBtn.addEventListener("click", () => saveLlmConfig(true));
+  els.cfgTestBtn.addEventListener("click", async () => {
+    const payload = llmFormPayload();
+    const testedForm = JSON.stringify(payload);
+    els.cfgTestBtn.disabled = true;
+    setLlmFeedback("测试连接中...");
+    try {
+      const data = await submitLlmForm("/api/llm/test", payload);
+      if (testedForm !== JSON.stringify(llmFormPayload())) {
+        setLlmFeedback("配置已变更，请重新测试当前设置。");
+        return;
+      }
+      if (LOCAL_AGENT_NAMES[payload.provider]) {
+        state.testedCli = {
+          provider: payload.provider,
+          path: payload.cli_path,
+          agent: { available: Boolean(data.binary), path: data.binary },
+        };
+        syncLlmForm();
+      }
+      const elapsed = data.latency_ms == null ? "" : ` · ${data.latency_ms} ms`;
+      setLlmFeedback(
+        data.ok ? `连接成功${elapsed} · ${data.reply}` : `连接失败${elapsed} · ${data.error}`,
+        !data.ok
+      );
+    } catch (err) {
+      setLlmFeedback(`测试失败 · ${err.message}`, true);
+    } finally {
+      els.cfgTestBtn.disabled = false;
+    }
+  });
+
+  async function saveDataSourceConfig(clearKeys = false) {
+    els.dsFeedback.textContent = "保存中...";
+    const res = await fetch("/api/data-source/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: els.dsSource.value,
+        alpaca_api_key: clearKeys ? "" : els.dsApiKey.value,
+        alpaca_api_secret: clearKeys ? "" : els.dsApiSecret.value,
+        alpaca_feed: els.dsFeed.value,
+        clear_alpaca_keys: clearKeys,
+      }),
+    });
+    if (res.ok) {
+      els.dsFeedback.textContent = "数据源配置已保存！";
+      els.dsApiKey.value = "";
+      els.dsApiSecret.value = "";
+      await loadDataSourceStatus();
+      refreshAll();
+    } else {
+      els.dsFeedback.textContent = `保存失败 HTTP ${res.status}`;
+    }
+  }
+  els.dsConfigForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    saveDataSourceConfig(false);
+  });
+  els.dsClearBtn.addEventListener("click", () => saveDataSourceConfig(true));
+  els.dsTestBtn.addEventListener("click", async () => {
+    els.dsFeedback.textContent = "正在测试 Alpaca 连接...";
+    const res = await fetch("/api/data-source/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        alpaca_api_key: els.dsApiKey.value,
+        alpaca_api_secret: els.dsApiSecret.value,
+        alpaca_feed: els.dsFeed.value,
+      }),
+    });
+    const out = await res.json().catch(() => ({}));
+    els.dsFeedback.textContent = res.ok ? `连接成功: ${out.message || "OK"}` : `连接失败: ${out.detail || res.status}`;
+  });
+
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(relayoutCharts);
+    ro.observe(els.chartMainWrap);
+  }
+
+  // Boot
+  refreshAll();
+  loadAlerts();
+  loadLlmStatus();
+  loadDataSourceStatus();
+  loadChatSessions();
+  setInterval(loadAlerts, 30000);
+})();

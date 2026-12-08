@@ -1,0 +1,325 @@
+"""Command-line interface for us-stock-dot-kit (`tvdot`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from tvdot.alerts import (
+    SUPPORTED_CONDITIONS,
+    add_alert_rule,
+    check_alerts,
+    format_alerts_markdown,
+    init_alerts_config,
+    load_alerts_config,
+    remove_alert_rule,
+)
+from tvdot.analyze import analyze_symbol, format_analysis_markdown
+from tvdot.backtest import BACKTEST_STRATEGIES, format_backtest_markdown, run_backtest
+from tvdot.chart import render_lightweight_html, render_plotly_html, render_png_chart
+from tvdot.indicators import compute_indicators, compute_signal_summary, sanitize_records
+from tvdot.market_data import UNIVERSES, fetch_ohlcv
+from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
+
+
+def _cmd_chart(args: argparse.Namespace) -> int:
+    sym = args.symbol.strip().upper()
+    df = fetch_ohlcv(sym, period=args.period, interval=args.interval)
+    if df.empty:
+        print(f"Error: No data found for {sym}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generated: list[str] = []
+
+    if args.format in {"both", "png"}:
+        png_path = out_dir / f"{sym}_{args.interval}.png"
+        render_png_chart(
+            df,
+            sym,
+            png_path,
+            interval=args.interval,
+            overlays=args.overlays,
+            subplots=args.subplots,
+        )
+        generated.append(str(png_path))
+
+    if args.format in {"both", "html"}:
+        html_path = out_dir / f"{sym}_{args.interval}.html"
+        if args.html_engine == "plotly":
+            render_plotly_html(df, sym, html_path, interval=args.interval)
+        else:
+            render_lightweight_html(df, sym, html_path, interval=args.interval)
+        generated.append(str(html_path))
+
+    for p in generated:
+        print(f"Generated: {p}")
+    return 0
+
+
+def _cmd_indicators(args: argparse.Namespace) -> int:
+    sym = args.symbol.strip().upper()
+    df = fetch_ohlcv(sym, period=args.period, interval=args.interval)
+    if df.empty:
+        print(f"Error: No data found for {sym}", file=sys.stderr)
+        return 1
+
+    ind = compute_indicators(df)
+    summary = compute_signal_summary(df, sym)
+    tail_df = ind.tail(args.tail).copy()
+    tail_df.insert(0, "Timestamp", tail_df.index.strftime("%Y-%m-%d %H:%M"))
+
+    cols = [
+        "Timestamp", "Close", "Volume", "EMA20", "EMA50", "SMA200", "VWAP",
+        "RSI", "MACD", "MACD_SIGNAL", "KDJ_J", "ADX", "ATR", "SUPERTREND", "BB_SQUEEZE", "VOL_RATIO",
+    ]
+    avail = [c for c in cols if c in tail_df.columns]
+    records = sanitize_records(tail_df[avail].to_dict(orient="records"))
+
+    if args.json:
+        print(json.dumps({"summary": summary, "recent": records}, indent=2))
+        return 0
+
+    print(f"## {sym} ({args.interval}) | Score: {summary['score']:+d} [{summary['trend']}]")
+    print(f"- Close: {summary['close']} ({summary['change_pct']:+.2f}%) | RSI14: {summary['rsi14']} | MACD: {summary['macd_status']} | SuperTrend: {summary['supertrend_dir']} ({summary['supertrend']})")
+    print(f"- Supports: 20D={summary['support_20d']}, EMA20={summary['ema20']}, SMA200={summary['sma200']} | 20D High={summary['resistance_20d']}")
+    print("\nRecent bars:")
+    print(tail_df[avail].round(2).to_string(index=False))
+    return 0
+
+
+def _cmd_screen(args: argparse.Namespace) -> int:
+    payload = screen_us_stocks(
+        universe=args.universe,
+        symbols=args.symbols,
+        strategy=args.strategy,
+        expr=args.expr,
+        period=args.period,
+        interval=args.interval,
+        top=args.top,
+        source=args.source,
+    )
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_screen_markdown(payload))
+    return 0
+
+
+def _cmd_alert(args: argparse.Namespace) -> int:
+    sub = args.alert_cmd
+    if sub == "init":
+        path = init_alerts_config(args.config, overwrite=args.force)
+        print(f"Initialized alert config: {path}")
+        return 0
+    if sub == "list":
+        cfg = load_alerts_config(args.config)
+        print(json.dumps(cfg, indent=2))
+        return 0
+    if sub == "add":
+        rule = add_alert_rule(
+            config_path=args.config,
+            symbol=args.symbol,
+            condition=args.condition,
+            threshold=args.threshold,
+            interval=args.interval,
+            note=args.note,
+            rule_id=args.id,
+        )
+        print(f"Added rule: {json.dumps(rule)}")
+        return 0
+    if sub == "remove":
+        ok = remove_alert_rule(args.config, args.id)
+        if not ok:
+            print(f"Rule not found: {args.id}", file=sys.stderr)
+            return 1
+        print(f"Removed rule: {args.id}")
+        return 0
+    if sub == "check":
+        report = check_alerts(
+            config_path=args.config,
+            state_path=args.state,
+            force=args.force,
+            render_charts=args.chart,
+            output_dir=args.out,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(format_alerts_markdown(report))
+        return 0
+    return 1
+
+
+def _cmd_backtest(args: argparse.Namespace) -> int:
+    res = run_backtest(
+        symbol=args.symbol,
+        strategy=args.strategy,
+        period=args.period,
+        interval=args.interval,
+        cash=args.cash,
+        commission=args.commission,
+        optimize=args.optimize,
+        output_dir=args.out,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(format_backtest_markdown(res))
+    return 0
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    tfs = [x.strip() for x in args.timeframes.split(",") if x.strip()]
+    report = analyze_symbol(
+        symbol=args.symbol,
+        timeframes=tfs,
+        render_chart=args.chart,
+        output_dir=args.out,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_analysis_markdown(report))
+    return 0
+
+
+def _cmd_web(args: argparse.Namespace) -> int:
+    import threading
+    import time
+    import webbrowser
+
+    import uvicorn
+
+    url = f"http://{args.host}:{args.port}"
+    if args.open:
+        def _open_browser():
+            time.sleep(1.2)
+            webbrowser.open(url)
+        threading.Thread(target=_open_browser, daemon=True).start()
+
+    uvicorn.run("tvdot.web_server:app", host=args.host, port=args.port, reload=False)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tvdot",
+        description="US Stock TradingView-Replacement CLI for ChatGPT Dot",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # chart
+    p_chart = sub.add_parser("chart", help="Render TradingView-style PNG and/or interactive HTML chart")
+    p_chart.add_argument("symbol", help="US ticker symbol (e.g. NVDA, AAPL, SPY)")
+    p_chart.add_argument("--period", default="6mo", help="Lookback period (default: 6mo)")
+    p_chart.add_argument("--interval", default="1d", help="Bar interval: 5m, 15m, 1h, 1d, 1wk (default: 1d)")
+    p_chart.add_argument("--overlays", default="EMA20,EMA50,SMA200,BB,SUPERTREND", help="Comma-separated overlays")
+    p_chart.add_argument("--subplots", default="RSI,MACD", help="Comma-separated subplots: RSI,MACD,KDJ,ADX")
+    p_chart.add_argument("--format", choices=["both", "png", "html"], default="both")
+    p_chart.add_argument("--html-engine", choices=["lightweight", "plotly"], default="lightweight")
+    p_chart.add_argument("--out", default="outputs", help="Output directory")
+    p_chart.set_defaults(func=_cmd_chart)
+
+    # indicators
+    p_ind = sub.add_parser("indicators", help="Compute 20+ technical indicators & composite score")
+    p_ind.add_argument("symbol")
+    p_ind.add_argument("--period", default="6mo")
+    p_ind.add_argument("--interval", default="1d")
+    p_ind.add_argument("--tail", type=int, default=10)
+    p_ind.add_argument("--json", action="store_true")
+    p_ind.set_defaults(func=_cmd_indicators)
+
+    # screen
+    p_scr = sub.add_parser("screen", help="Screen US stocks by preset strategy or custom expression")
+    p_scr.add_argument("--universe", choices=list(UNIVERSES.keys()), default="us_top50")
+    p_scr.add_argument("--symbols", help="Comma-separated tickers (overrides --universe)")
+    p_scr.add_argument("--strategy", choices=list(STRATEGIES.keys()), default="all")
+    p_scr.add_argument("--expr", help='Safe filter expression, e.g. "RSI < 35 and CLOSE > SMA200"')
+    p_scr.add_argument("--period", default="1y")
+    p_scr.add_argument("--interval", default="1d")
+    p_scr.add_argument("--top", type=int, default=15)
+    p_scr.add_argument("--source", choices=["yfinance", "tvscreener"], default="yfinance")
+    p_scr.add_argument("--json", action="store_true")
+    p_scr.set_defaults(func=_cmd_screen)
+
+    # alert
+    p_al = sub.add_parser("alert", help="Manage and evaluate scheduled US stock alert rules")
+    al_sub = p_al.add_subparsers(dest="alert_cmd", required=True)
+
+    p_al_init = al_sub.add_parser("init", help="Create default alerts.json")
+    p_al_init.add_argument("--config", default="alerts.json")
+    p_al_init.add_argument("--force", action="store_true")
+    p_al_init.set_defaults(func=_cmd_alert)
+
+    p_al_list = al_sub.add_parser("list", help="List alert rules")
+    p_al_list.add_argument("--config", default="alerts.json")
+    p_al_list.set_defaults(func=_cmd_alert)
+
+    p_al_add = al_sub.add_parser("add", help="Add an alert rule")
+    p_al_add.add_argument("symbol")
+    p_al_add.add_argument("--condition", required=True, choices=sorted(SUPPORTED_CONDITIONS))
+    p_al_add.add_argument("--threshold", type=float, default=None)
+    p_al_add.add_argument("--interval", default="1d")
+    p_al_add.add_argument("--note", default="")
+    p_al_add.add_argument("--id", default=None)
+    p_al_add.add_argument("--config", default="alerts.json")
+    p_al_add.set_defaults(func=_cmd_alert)
+
+    p_al_rm = al_sub.add_parser("remove", help="Remove an alert rule by id")
+    p_al_rm.add_argument("id")
+    p_al_rm.add_argument("--config", default="alerts.json")
+    p_al_rm.set_defaults(func=_cmd_alert)
+
+    p_al_chk = al_sub.add_parser("check", help="Evaluate all enabled alerts")
+    p_al_chk.add_argument("--config", default="alerts.json")
+    p_al_chk.add_argument("--state", default="alert_state.json")
+    p_al_chk.add_argument("--force", action="store_true", help="Ignore cooldown deduplication")
+    p_al_chk.add_argument("--chart", action="store_true", help="Render PNG charts for triggered alerts")
+    p_al_chk.add_argument("--out", default="outputs")
+    p_al_chk.add_argument("--json", action="store_true")
+    p_al_chk.set_defaults(func=_cmd_alert)
+
+    # backtest
+    p_bt = sub.add_parser("backtest", help="Backtest trading strategies on US equities")
+    p_bt.add_argument("symbol")
+    p_bt.add_argument("--strategy", choices=BACKTEST_STRATEGIES, default="ema_cross")
+    p_bt.add_argument("--period", default="2y")
+    p_bt.add_argument("--interval", default="1d")
+    p_bt.add_argument("--cash", type=float, default=10000.0)
+    p_bt.add_argument("--commission", type=float, default=0.001)
+    p_bt.add_argument("--optimize", action="store_true", help="Grid-search best parameters for Sharpe Ratio")
+    p_bt.add_argument("--out", default="outputs")
+    p_bt.add_argument("--json", action="store_true")
+    p_bt.set_defaults(func=_cmd_backtest)
+
+    # analyze
+    p_an = sub.add_parser("analyze", help="Generate multi-timeframe AI agent trading briefing")
+    p_an.add_argument("symbol")
+    p_an.add_argument("--timeframes", default="1wk,1d,1h")
+    p_an.add_argument("--chart", action="store_true", help="Also generate 1d PNG chart")
+    p_an.add_argument("--out", default="outputs")
+    p_an.add_argument("--json", action="store_true")
+    p_an.set_defaults(func=_cmd_analyze)
+
+    # web
+    p_web = sub.add_parser("web", help="Launch local TradingView-style Web Workstation + AI Agent")
+    p_web.add_argument("--host", default="127.0.0.1")
+    p_web.add_argument("--port", type=int, default=7860)
+    p_web.add_argument("--open", action="store_true", help="Open browser automatically")
+    p_web.set_defaults(func=_cmd_web)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
