@@ -259,6 +259,15 @@
                 </select>
                 <button id="wl-sync-btn" type="button" class="btn btn-primary">↻ 同步 Moomoo</button>
                 <button id="wl-settings-btn" type="button" class="btn btn-ghost">⚙ OpenD 设置</button>
+                <label class="tb-check" title="每 15 分钟在后台自动同步 Moomoo 自选股"><input type="checkbox" id="wl-sched-enabled" checked /> 定时同步</label>
+                <select id="wl-sched-interval" aria-label="自选股定时同步间隔">
+                  <option value="5">每 5 分钟</option>
+                  <option value="15" selected>每 15 分钟</option>
+                  <option value="30">每 30 分钟</option>
+                  <option value="60">每 60 分钟</option>
+                  <option value="120">每 120 分钟</option>
+                </select>
+                <span id="wl-sched-status" class="tool-status-inline wl-sched-status"></span>
                 <span id="wl-status" class="tool-status-inline">尚未同步</span>
               </div>
               <div id="wl-sync-summary" class="wl-summary"></div>
@@ -474,13 +483,14 @@
 
       <form id="datasource-config-form" class="modal-body hidden">
         <div class="ds-note">
-          Yahoo Finance 对 <code>1m/5m/15m/30m</code> 免费历史上限为 7~60 天。注册免费的
-          <strong>Alpaca Paper Trading</strong> 账号并填入 API Key 后，可解锁多年分钟级历史 K 线与盘前盘后数据。
+          看盘与预警优先使用 <strong>Moomoo OpenD LV2</strong>（实时推送，不扣历史额度）；
+          批量选股自动绕开 Moomoo 改用 Alpaca/Yahoo 保护额度。
         </div>
         <label>
           <span>数据源模式</span>
           <select id="ds-source">
-            <option value="auto">自动（已配置 Alpaca 时优先 Alpaca，失败自动回退 Yahoo）</option>
+            <option value="auto">自动（看盘/预警优先 Moomoo OpenD → Alpaca → Yahoo；选股自动绕开 Moomoo）</option>
+            <option value="moomoo">仅使用 Moomoo OpenD (美股正股/ETF)</option>
             <option value="alpaca">仅使用 Alpaca</option>
             <option value="yfinance">仅使用 Yahoo Finance (免费免 Key)</option>
           </select>
@@ -500,6 +510,48 @@
             <option value="sip">SIP（付费全市场合并源）</option>
           </select>
         </label>
+        <section class="ds-moomoo-group">
+          <div class="ds-moomoo-head">
+            <strong>Moomoo OpenD LV2 K 线</strong>
+            <small>看盘/预警实时源</small>
+          </div>
+          <label class="cfg-checkbox">
+            <input id="ds-moomoo-enabled" type="checkbox" />
+            <span>自动优先启用 Moomoo OpenD K 线</span>
+          </label>
+          <label class="cfg-checkbox">
+            <input id="ds-moomoo-stream" type="checkbox" />
+            <span>启用实时 K 线 SSE 推送</span>
+          </label>
+          <div class="ds-moomoo-grid">
+            <label>
+              <span>复权方式</span>
+              <select id="ds-moomoo-autype">
+                <option value="qfq">前复权 (qfq)</option>
+                <option value="hfq">后复权 (hfq)</option>
+                <option value="none">不复权 (none)</option>
+              </select>
+            </label>
+            <label>
+              <span>交易时段</span>
+              <select id="ds-moomoo-session">
+                <option value="eth">盘前盘后 (ETH)</option>
+                <option value="all">含夜盘 (ALL)</option>
+              </select>
+            </label>
+            <label>
+              <span>订阅软上限 (5-200)</span>
+              <input id="ds-moomoo-max-subs" type="number" min="5" max="200" step="1" />
+            </label>
+          </div>
+          <div id="ds-moomoo-status-box" class="ds-moomoo-status">
+            正在读取 Moomoo K 线状态...
+          </div>
+          <div class="ds-moomoo-actions">
+            <button id="ds-moomoo-test-btn" type="button" class="btn btn-ghost btn-sm">测试 Moomoo K 线</button>
+            <button id="ds-open-opend-btn" type="button" class="btn btn-ghost btn-sm">前往 Moomoo OpenD 设置</button>
+          </div>
+        </section>
         <div id="ds-feedback" class="cfg-feedback"></div>
         <div class="modal-actions">
           <button id="ds-test-btn" type="button" class="btn btn-ghost">测试 Alpaca 连接</button>
@@ -512,43 +564,143 @@
         <div class="ds-note">
           Moomoo 自选股仅做<strong>单向只读拉取</strong>：连接本机/局域网 Moomoo OpenD，
           读取分组与标的写入本地 <code>outputs/watchlists.json</code>，不会修改原账户自选列表。
-          未安装 <code>moomoo-api</code> 时可继续使用下方「自选股」Tab 的手动导入。
+          <strong>本工具不采集、不保存任何 Moomoo 账号密码</strong>，登录完全由官方 OpenD
+          桌面窗口完成（扫码或缓存登录态）。
         </div>
-        <label>
-          <span>SDK</span>
-          <select id="mms-sdk">
-            <option value="moomoo">moomoo (推荐)</option>
-            <option value="auto">auto（moomoo 优先，回退 futu）</option>
-            <option value="futu">futu</option>
-          </select>
-        </label>
-        <label>
-          <span>OpenD Host</span>
-          <input id="mms-host" type="text" placeholder="127.0.0.1" />
-        </label>
-        <label>
-          <span>OpenD Port（1..65535）</span>
-          <input id="mms-port" type="number" min="1" max="65535" step="1" placeholder="11111" />
-        </label>
-        <label>
-          <span>指定分组（逗号分隔，留空同步全部）</span>
-          <input id="mms-groups" type="text" placeholder="美股核心, 手动自选" />
-        </label>
-        <label class="cfg-checkbox">
-          <input id="mms-us-only" type="checkbox" checked />
-          <span>仅保留美股 (US.*)</span>
-        </label>
-        <label class="cfg-checkbox">
-          <input id="mms-equities-only" type="checkbox" checked />
-          <span>仅保留正股与 ETF（过滤期权/指数等衍生品）</span>
-        </label>
-        <div id="mms-sdk-status" class="ds-note cli-status" role="status"></div>
-        <div id="mms-feedback" class="cfg-feedback" role="status"></div>
-        <div class="modal-actions">
-          <button id="mms-test-btn" type="button" class="btn btn-ghost">测试 OpenD 连接</button>
-          <button id="mms-save-btn" type="button" class="btn btn-ghost">保存配置</button>
-          <button id="mms-save-sync-btn" type="button" class="btn btn-primary">保存并立即同步</button>
-        </div>
+
+        <section class="opend-step">
+          <div class="opend-step-head">
+            <span class="opend-step-index">1</span>
+            <div class="opend-step-title">
+              <strong>环境状态</strong>
+              <small>SDK / OpenD 程序 / 网关</small>
+            </div>
+            <button id="mms-refresh-status-btn" type="button" class="btn btn-ghost btn-sm">↻ 刷新状态</button>
+          </div>
+          <div class="opend-status-grid">
+            <div class="opend-status-card">
+              <span id="mms-lamp-sdk" class="opend-lamp idle">●</span>
+              <div class="opend-card-main">
+                <strong>Moomoo SDK</strong>
+                <span id="mms-sdk-status" class="opend-status-text">正在检测...</span>
+              </div>
+              <button id="mms-install-sdk-btn" type="button" class="btn btn-ghost btn-sm hidden">一键安装 moomoo-api</button>
+            </div>
+            <div class="opend-status-card opend-status-card-wide">
+              <span id="mms-lamp-binary" class="opend-lamp idle">●</span>
+              <div class="opend-card-main">
+                <strong>OpenD 程序</strong>
+                <select id="mms-binary-select" aria-label="OpenD 程序">
+                  <option value="">自动探测中...</option>
+                </select>
+                <span id="mms-binary-path" class="opend-path">正在扫描本机 OpenD 可执行文件...</span>
+              </div>
+            </div>
+            <div class="opend-status-card">
+              <span id="mms-lamp-gateway" class="opend-lamp idle">●</span>
+              <div class="opend-card-main">
+                <strong>OpenD 网关</strong>
+                <span id="mms-gateway-status" class="opend-status-text">正在检测...</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="opend-step">
+          <div class="opend-step-head">
+            <span class="opend-step-index">2</span>
+            <div class="opend-step-title">
+              <strong>快捷操作</strong>
+              <small>启动 → 桌面扫码登录 → 自动检测网关</small>
+            </div>
+          </div>
+          <div class="opend-actions">
+            <button id="mms-start-btn" type="button" class="btn btn-primary">▶ 一键启动 Moomoo OpenD</button>
+            <button id="mms-stop-btn" type="button" class="btn btn-ghost">■ 停止 OpenD</button>
+            <button id="mms-test-btn" type="button" class="btn btn-ghost">测试连接 / 刷新分组</button>
+            <button id="mms-save-sync-btn" type="button" class="btn btn-primary">一键同步自选股</button>
+          </div>
+          <div id="mms-start-hint" class="opend-hint">
+            未检测到运行中的网关。启动 GUI 后请在桌面 OpenD 窗口完成扫码/登录，本页会自动轮询 90 秒。
+          </div>
+          <div id="mms-feedback" class="cfg-feedback" role="status"></div>
+        </section>
+
+        <section class="opend-step">
+          <div class="opend-step-head">
+            <span class="opend-step-index">3</span>
+            <div class="opend-step-title">
+              <strong>自选分组</strong>
+              <small>勾选自定义分组；留空 = 自动同步全部自定义分组 + 美股兜底</small>
+            </div>
+          </div>
+          <div id="mms-group-status" class="opend-hint">连接成功后自动加载分组。</div>
+          <div class="opend-group-actions">
+            <button id="mms-select-custom-btn" type="button" class="btn btn-ghost btn-sm">全选自定义分组</button>
+            <button id="mms-clear-groups-btn" type="button" class="btn btn-ghost btn-sm">留空（自动同步全部自定义分组 + 美股）</button>
+          </div>
+          <div id="mms-groups-wrap" class="opend-group-chips">
+            <span class="opend-hint">暂无分组数据，请先测试连接。</span>
+          </div>
+        </section>
+
+        <details class="opend-advanced">
+          <summary>高级设置与运行日志</summary>
+          <div class="opend-advanced-grid">
+            <label>
+              <span>SDK</span>
+              <select id="mms-sdk">
+                <option value="moomoo">moomoo (推荐)</option>
+                <option value="auto">auto（moomoo 优先，回退 futu）</option>
+                <option value="futu">futu</option>
+              </select>
+            </label>
+            <label>
+              <span>OpenD Host</span>
+              <input id="mms-host" type="text" placeholder="127.0.0.1" />
+            </label>
+            <label>
+              <span>OpenD Port（1..65535）</span>
+              <input id="mms-port" type="number" min="1" max="65535" step="1" placeholder="11111" />
+            </label>
+            <label>
+              <span>启动模式</span>
+              <select id="mms-opend-mode">
+                <option value="gui">gui（桌面 GUI / AppImage）</option>
+                <option value="cli">cli（命令行 OpenD）</option>
+                <option value="auto">auto（按文件推断）</option>
+              </select>
+            </label>
+            <label class="opend-span-2">
+              <span>自定义 OpenD 路径（可执行文件，留空自动探测）</span>
+              <input id="mms-opend-path" type="text" placeholder="~/Downloads/moomoo-opend/.../OpenD" />
+            </label>
+            <label class="opend-span-2">
+              <span>手动分组（逗号分隔；留空 = 自动同步全部自定义分组 + 美股兜底）</span>
+              <input id="mms-groups" type="text" placeholder="留空即可，无需再全选 28 个系统分组" />
+            </label>
+            <label class="cfg-checkbox">
+              <input id="mms-us-only" type="checkbox" checked />
+              <span>仅保留美股 (US.*)</span>
+            </label>
+            <label class="cfg-checkbox">
+              <input id="mms-equities-only" type="checkbox" checked />
+              <span>仅保留正股与 ETF（过滤期权/指数等衍生品）</span>
+            </label>
+            <label class="cfg-checkbox opend-span-2">
+              <input id="mms-include-system-groups" type="checkbox" />
+              <span>同时同步全部系统分组（默认关闭：仅自定义分组 + 1 个美股兜底系统分组）</span>
+            </label>
+          </div>
+          <div class="opend-log-head">
+            <span>OpenD 最近日志</span>
+            <button id="mms-log-refresh-btn" type="button" class="btn btn-ghost btn-sm">刷新日志</button>
+          </div>
+          <pre id="mms-log" class="opend-log">暂无日志。</pre>
+          <div class="modal-actions">
+            <button id="mms-save-btn" type="button" class="btn btn-ghost">保存高级配置</button>
+          </div>
+        </details>
       </form>
     </div>
   </div>

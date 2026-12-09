@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing, asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import os
@@ -73,11 +73,26 @@ from tvdot.market_data import (
     get_data_source_settings,
     get_fundamentals,
 )
+from tvdot.moomoo_opend import (
+    format_opend_status_markdown,
+    get_opend_status,
+    install_moomoo_sdk,
+    start_opend,
+    stop_opend,
+)
 from tvdot.moomoo_sync import (
+    check_opend_tcp,
     detect_moomoo_sdks,
     fetch_moomoo_watchlist,
     get_moomoo_settings,
     test_moomoo_connection,
+)
+from tvdot.moomoo_kline import (
+    close_moomoo_kline_manager,
+    get_moomoo_kline_manager,
+    get_moomoo_kline_status,
+    is_moomoo_kline_symbol,
+    test_moomoo_kline,
 )
 from tvdot.screener import (
     STRATEGIES as SCREEN_STRATEGIES,
@@ -88,6 +103,7 @@ from tvdot.screener import (
 from tvdot.watchlist import (
     get_watchlist_snapshot,
     import_manual_watchlist,
+    load_watchlist,
     save_synced_watchlist,
     set_active_group,
 )
@@ -101,6 +117,22 @@ OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 CHAT_SESSIONS_PATH = OUTPUTS_DIR / "copilot_sessions.json"
 WATCHLIST_PATH = OUTPUTS_DIR / "watchlists.json"
 _ENV_UPDATE_LOCK = Lock()
+_WATCHLIST_SYNC_LOCK = Lock()
+_WATCHLIST_SYNC_EXEC_LOCK = Lock()
+_WATCHLIST_SCHEDULER_LOCK = Lock()
+_WATCHLIST_SYNC_PROGRESS: dict[str, Any] = {
+    "running": False,
+    "phase": "idle",
+    "current": 0,
+    "total": 0,
+    "current_group": "",
+    "synced_groups": 0,
+    "failed_groups": 0,
+    "wait_seconds": 0,
+    "message": "",
+    "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+_WATCHLIST_SYNC_PROGRESS_KEYS = set(_WATCHLIST_SYNC_PROGRESS)
 
 if ENV_PATH.exists():
     load_dotenv(ENV_PATH)
@@ -133,6 +165,186 @@ _SCHEDULER_STATE: dict[str, Any] = {
     "last_run_utc": None,
     "recent_notifications": [],
 }
+
+
+def _clamp_watchlist_interval(value: Any, default: int = 15) -> int:
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        minutes = default
+    return max(1, min(1440, minutes))
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    candidates = [text]
+    if text.endswith("Z"):
+        candidates.append(f"{text[:-1]}+00:00")
+    for candidate in candidates:
+        try:
+            parsed = datetime.fromisoformat(candidate)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return None
+
+
+def _cached_watchlist_synced_at() -> str | None:
+    try:
+        snapshot = load_watchlist(WATCHLIST_PATH)
+    except Exception:
+        return None
+    last_sync = snapshot.get("last_sync")
+    if not isinstance(last_sync, dict):
+        return None
+    value = last_sync.get("synced_at_utc")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _is_watchlist_sync_due(
+    now_utc: datetime,
+    state: dict[str, Any],
+    last_synced_utc: str | None = None,
+) -> tuple[bool, datetime | None]:
+    if not bool(state.get("enabled", False)):
+        return False, None
+    now_dt = now_utc
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+    interval = _clamp_watchlist_interval(state.get("interval_minutes", 15))
+    references = [
+        _parse_utc_datetime(state.get("last_attempt_utc")),
+        _parse_utc_datetime(state.get("last_run_utc")),
+        _parse_utc_datetime(last_synced_utc),
+    ]
+    references = [reference for reference in references if reference is not None]
+    if not references:
+        return True, now_dt
+    reference_dt = max(references)
+    next_run = reference_dt + timedelta(minutes=interval)
+    return now_dt >= next_run, next_run
+
+
+def _initial_watchlist_scheduler_state() -> dict[str, Any]:
+    settings = get_moomoo_settings()
+    return {
+        "enabled": bool(settings.get("auto_sync_enabled", True)),
+        "interval_minutes": _clamp_watchlist_interval(
+            settings.get("auto_sync_interval_minutes", 15)
+        ),
+        "running": False,
+        "last_run_utc": None,
+        "last_attempt_utc": None,
+        "last_status": "idle",
+        "last_error": "",
+        "last_trigger": "",
+        "next_run_utc": None,
+    }
+
+
+_WATCHLIST_SCHEDULER_STATE: dict[str, Any] = _initial_watchlist_scheduler_state()
+
+
+def _compute_watchlist_next_run_utc(
+    state: dict[str, Any],
+    now_utc: datetime | None = None,
+    last_synced_utc: str | None = None,
+) -> str | None:
+    if not bool(state.get("enabled")):
+        return None
+    if not state.get("last_attempt_utc") and not state.get("last_run_utc"):
+        if last_synced_utc is None:
+            last_synced_utc = _cached_watchlist_synced_at()
+    _due, next_run = _is_watchlist_sync_due(
+        now_utc or _utc_now(), state, last_synced_utc=last_synced_utc
+    )
+    return _format_utc(next_run)
+
+
+def _get_watchlist_scheduler_state(
+    last_synced_utc: str | None = None,
+) -> dict[str, Any]:
+    with _WATCHLIST_SCHEDULER_LOCK:
+        state = dict(_WATCHLIST_SCHEDULER_STATE)
+    state["running"] = bool(_WATCHLIST_SYNC_EXEC_LOCK.locked())
+    state["next_run_utc"] = _compute_watchlist_next_run_utc(
+        state, last_synced_utc=last_synced_utc
+    )
+    return state
+
+
+def _update_watchlist_scheduler_state(updates: dict[str, Any]) -> None:
+    with _WATCHLIST_SCHEDULER_LOCK:
+        _WATCHLIST_SCHEDULER_STATE.update(updates)
+        _WATCHLIST_SCHEDULER_STATE["next_run_utc"] = _compute_watchlist_next_run_utc(
+            _WATCHLIST_SCHEDULER_STATE
+        )
+
+
+_update_watchlist_scheduler_state({})
+
+
+def _update_watchlist_sync_progress(updates: dict[str, Any]) -> None:
+    with _WATCHLIST_SYNC_LOCK:
+        for key in _WATCHLIST_SYNC_PROGRESS_KEYS:
+            if key in updates and key != "updated_at_utc":
+                _WATCHLIST_SYNC_PROGRESS[key] = updates[key]
+        _WATCHLIST_SYNC_PROGRESS["updated_at_utc"] = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+
+def _get_watchlist_sync_progress() -> dict[str, Any]:
+    with _WATCHLIST_SYNC_LOCK:
+        return dict(_WATCHLIST_SYNC_PROGRESS)
+
+
+def _reset_watchlist_sync_progress() -> None:
+    with _WATCHLIST_SYNC_LOCK:
+        _WATCHLIST_SYNC_PROGRESS.update(
+            {
+                "running": True,
+                "phase": "starting",
+                "current": 0,
+                "total": 0,
+                "current_group": "",
+                "synced_groups": 0,
+                "failed_groups": 0,
+                "wait_seconds": 0,
+                "message": "准备开始同步...",
+                "updated_at_utc": datetime.now(timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                ),
+            }
+        )
 
 
 def _send_desktop_notification(title: str, message: str) -> None:
@@ -202,18 +414,32 @@ async def _scheduler_loop() -> None:
             pass
 
 
+async def _watchlist_scheduler_loop() -> None:
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await _run_scheduled_watchlist_sync_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_alerts_config(ALERTS_PATH)
     task = asyncio.create_task(_scheduler_loop())
+    watchlist_task = asyncio.create_task(_watchlist_scheduler_loop())
     try:
         yield
     finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        for background_task in (task, watchlist_task):
+            background_task.cancel()
+            try:
+                await background_task
+            except asyncio.CancelledError:
+                pass
+        await asyncio.to_thread(close_moomoo_kline_manager)
 
 
 app = FastAPI(
@@ -457,6 +683,8 @@ def _build_chart_payload(
         "clamped": bool(meta.get("clamped", False)),
         "source_used": meta.get("source_used", "yfinance"),
         "feed": meta.get("feed", "yahoo"),
+        "realtime_capable": bool(meta.get("realtime_capable", False)),
+        "moomoo_method": meta.get("moomoo_method"),
         "fallback_reason": meta.get("fallback_reason"),
         "actual_start": first_dt,
         "actual_end": last_dt,
@@ -517,6 +745,115 @@ async def api_chart_data(
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"加载图表失败: {exc}")
+
+
+@app.get("/api/chart-stream")
+async def api_chart_stream(
+    symbol: str = Query("NVDA"),
+    interval: str = Query("1d"),
+    prepost: bool = Query(False),
+    source: str | None = Query(None),
+):
+    clean_symbol = symbol.strip().upper()
+    clean_interval = interval.strip().lower()
+
+    async def event_stream():
+        cfg = get_data_source_settings()
+        pref = (source or cfg["source"]).strip().lower() or "auto"
+        reason = ""
+        if pref in {"alpaca", "yfinance"}:
+            reason = f"当前数据源为 {pref}，未启用 Moomoo 实时 K 线推送。"
+        elif not cfg.get("moomoo_kline_stream", True):
+            reason = "Moomoo 实时 K 线推送已在数据源设置中关闭。"
+        elif not is_moomoo_kline_symbol(clean_symbol):
+            reason = f"{clean_symbol} 不属于美股正股/ETF，使用轮询模式。"
+        if reason:
+            yield _sse_event("status", {"connected": False, "mode": "polling", "reason": reason})
+            return
+
+        manager = get_moomoo_kline_manager()
+        try:
+            status = await asyncio.to_thread(manager.status, False)
+        except Exception as exc:
+            yield _sse_event(
+                "status",
+                {"connected": False, "mode": "polling", "reason": f"Moomoo OpenD 状态检测失败：{exc}"},
+            )
+            return
+        if not status.get("available"):
+            yield _sse_event(
+                "status",
+                {"connected": False, "mode": "polling", "reason": "Moomoo OpenD 不可达或未安装 SDK。"},
+            )
+            return
+        if not status.get("realtime_capable"):
+            yield _sse_event(
+                "status",
+                {
+                    "connected": False,
+                    "mode": "polling",
+                    "reason": f"Moomoo 账户无实时行情权限 (us_qot_right={status.get('us_qot_right') or 'N/A'})。",
+                },
+            )
+            return
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=256)
+        token: int | None = None
+        try:
+            token = await asyncio.to_thread(
+                manager.add_stream_listener,
+                clean_symbol,
+                clean_interval,
+                bool(prepost),
+                loop,
+                queue,
+            )
+        except Exception as exc:
+            yield _sse_event(
+                "status",
+                {"connected": False, "mode": "polling", "reason": f"订阅 Moomoo 实时 K 线失败：{exc}"},
+            )
+            return
+        try:
+            yield _sse_event(
+                "status",
+                {
+                    "connected": True,
+                    "mode": "stream",
+                    "source": "moomoo",
+                    "qot_right": status.get("us_qot_right") or "",
+                },
+            )
+            last_emit = 0.0
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    yield _sse_event("heartbeat", {"ts": int(time.time())})
+                    continue
+                now = time.monotonic()
+                if now - last_emit < 0.25:
+                    await asyncio.sleep(0.25 - (now - last_emit))
+                    while True:
+                        try:
+                            event = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                last_emit = time.monotonic()
+                payload = {"symbol": clean_symbol, "interval": clean_interval, **event}
+                yield _sse_event("kline", payload)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if token is not None:
+                await asyncio.to_thread(manager.remove_stream_listener, token)
+
+    return _AgentStreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/analyze")
@@ -1028,6 +1365,11 @@ class DataSourceConfigUpdate(BaseModel):
     alpaca_api_secret: str | None = None
     alpaca_feed: str = "iex"
     clear_alpaca_keys: bool = False
+    moomoo_kline_enabled: bool | None = None
+    moomoo_kline_autype: str | None = None
+    moomoo_kline_session: str | None = None
+    moomoo_kline_max_subs: int | None = None
+    moomoo_kline_stream: bool | None = None
 
 
 def _mask_key(key: str) -> str:
@@ -1047,13 +1389,19 @@ def api_data_source_get():
         "alpaca_configured": configured,
         "alpaca_feed": cfg["alpaca_feed"],
         "alpaca_key_preview": _mask_key(cfg["alpaca_api_key"]),
+        "moomoo_kline_enabled": cfg["moomoo_kline_enabled"],
+        "moomoo_kline_autype": cfg["moomoo_kline_autype"],
+        "moomoo_kline_session": cfg["moomoo_kline_session"],
+        "moomoo_kline_max_subs": cfg["moomoo_kline_max_subs"],
+        "moomoo_kline_stream": cfg["moomoo_kline_stream"],
+        "moomoo_sdk_installed": detect_moomoo_sdks(),
     }
 
 
 @app.post("/api/data-source/config")
 def api_data_source_post(payload: DataSourceConfigUpdate):
     source = payload.source.strip().lower() or "auto"
-    if source not in {"auto", "alpaca", "yfinance"}:
+    if source not in {"auto", "moomoo", "alpaca", "yfinance"}:
         source = "auto"
 
     feed = payload.alpaca_feed.strip().lower() or "iex"
@@ -1075,12 +1423,42 @@ def api_data_source_post(payload: DataSourceConfigUpdate):
         "ALPACA_API_SECRET": new_secret,
         "ALPACA_DATA_FEED": feed,
     }
+
+    moomoo_changed = False
+    if payload.moomoo_kline_enabled is not None:
+        updates["MOOMOO_KLINE_ENABLED"] = str(bool(payload.moomoo_kline_enabled)).lower()
+        moomoo_changed = True
+    if payload.moomoo_kline_stream is not None:
+        updates["MOOMOO_KLINE_STREAM"] = str(bool(payload.moomoo_kline_stream)).lower()
+        moomoo_changed = True
+    if payload.moomoo_kline_autype is not None:
+        autype = payload.moomoo_kline_autype.strip().lower()
+        if autype not in {"qfq", "hfq", "none"}:
+            raise HTTPException(status_code=400, detail="MOOMOO_KLINE_AUTYPE 仅支持 qfq / hfq / none。")
+        updates["MOOMOO_KLINE_AUTYPE"] = autype
+        moomoo_changed = True
+    if payload.moomoo_kline_session is not None:
+        session = payload.moomoo_kline_session.strip().lower()
+        if session not in {"eth", "all"}:
+            raise HTTPException(status_code=400, detail="MOOMOO_KLINE_SESSION 仅支持 eth / all。")
+        updates["MOOMOO_KLINE_SESSION"] = session
+        moomoo_changed = True
+    if payload.moomoo_kline_max_subs is not None:
+        max_subs = int(payload.moomoo_kline_max_subs)
+        if not 5 <= max_subs <= 200:
+            raise HTTPException(status_code=400, detail="MOOMOO_KLINE_MAX_SUBS 须为 5..200 的整数。")
+        updates["MOOMOO_KLINE_MAX_SUBS"] = str(max_subs)
+        moomoo_changed = True
+
     _persist_env_updates(updates)
     clear_ohlcv_cache()
+    if moomoo_changed:
+        get_moomoo_kline_manager().reset_settings()
     return api_data_source_get()
 
 
 class DataSourceTestRequest(BaseModel):
+    provider: str = "alpaca"
     alpaca_api_key: str | None = None
     alpaca_api_secret: str | None = None
     alpaca_feed: str | None = None
@@ -1088,6 +1466,13 @@ class DataSourceTestRequest(BaseModel):
 
 @app.post("/api/data-source/test")
 async def api_data_source_test(payload: DataSourceTestRequest | None = None):
+    provider = (payload.provider if payload else "alpaca") or "alpaca"
+    provider = provider.strip().lower()
+    if provider == "moomoo":
+        return await asyncio.to_thread(test_moomoo_kline)
+    if provider != "alpaca":
+        raise HTTPException(status_code=400, detail="provider 仅支持 alpaca / moomoo。")
+
     cfg = get_data_source_settings()
     eff_key = (
         payload.alpaca_api_key.strip()
@@ -1125,6 +1510,7 @@ async def api_data_source_test(payload: DataSourceTestRequest | None = None):
             "start": str(df.index[0])[:16],
             "end": str(df.index[-1])[:16],
             "feed": eff_feed,
+            "message": f"SPY 15m 拿到 {len(df)} 根 K 线 ({eff_feed.upper()})",
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -1137,6 +1523,11 @@ class MoomooConfigUpdate(BaseModel):
     groups: str = ""
     us_only: bool = True
     equities_only: bool = True
+    opend_path: str = ""
+    opend_mode: str = "gui"
+    include_system_groups: bool = False
+    auto_sync_enabled: bool | None = None
+    auto_sync_interval_minutes: int | None = None
 
 
 class MoomooTestRequest(BaseModel):
@@ -1145,11 +1536,28 @@ class MoomooTestRequest(BaseModel):
     sdk: str | None = None
 
 
+class MoomooOpenDStartRequest(BaseModel):
+    binary_path: str = ""
+    mode: str = "auto"
+    host: str | None = None
+    port: int | None = None
+
+
+class MoomooInstallSdkRequest(BaseModel):
+    sdk: str = "moomoo"
+
+
 class WatchlistSyncRequest(BaseModel):
     groups: list[str] | None = None
     us_only: bool | None = None
     equities_only: bool | None = None
+    include_system_groups: bool | None = None
     replace: bool = True
+
+
+class WatchlistSchedulerUpdateRequest(BaseModel):
+    enabled: bool
+    interval_minutes: int = 15
 
 
 class WatchlistImportRequest(BaseModel):
@@ -1180,19 +1588,39 @@ def api_moomoo_post(payload: MoomooConfigUpdate):
     sdk = payload.sdk.strip().lower() or "moomoo"
     if sdk not in {"moomoo", "auto", "futu"}:
         raise HTTPException(status_code=400, detail="MOOMOO_SDK 仅支持 moomoo / auto / futu。")
+    opend_mode = payload.opend_mode.strip().lower() or "gui"
+    if opend_mode not in {"gui", "cli", "auto"}:
+        raise HTTPException(status_code=400, detail="OpenD 模式仅支持 gui / cli / auto。")
     groups = ",".join(
         item.strip() for item in payload.groups.split(",") if item.strip()
     )
-    _persist_env_updates(
-        {
-            "MOOMOO_HOST": host,
-            "MOOMOO_PORT": str(int(payload.port)),
-            "MOOMOO_SDK": sdk,
-            "MOOMOO_GROUPS": groups,
-            "MOOMOO_US_ONLY": str(bool(payload.us_only)).lower(),
-            "MOOMOO_EQUITIES_ONLY": str(bool(payload.equities_only)).lower(),
-        }
-    )
+    updates = {
+        "MOOMOO_HOST": host,
+        "MOOMOO_PORT": str(int(payload.port)),
+        "MOOMOO_SDK": sdk,
+        "MOOMOO_GROUPS": groups,
+        "MOOMOO_US_ONLY": str(bool(payload.us_only)).lower(),
+        "MOOMOO_EQUITIES_ONLY": str(bool(payload.equities_only)).lower(),
+        "MOOMOO_OPEND_PATH": payload.opend_path.strip(),
+        "MOOMOO_OPEND_MODE": opend_mode,
+        "MOOMOO_INCLUDE_SYSTEM_GROUPS": str(bool(payload.include_system_groups)).lower(),
+    }
+    scheduler_updates: dict[str, Any] = {}
+    if payload.auto_sync_enabled is not None:
+        updates["MOOMOO_WATCHLIST_AUTO_SYNC"] = str(bool(payload.auto_sync_enabled)).lower()
+        scheduler_updates["enabled"] = bool(payload.auto_sync_enabled)
+    if payload.auto_sync_interval_minutes is not None:
+        interval_minutes = int(payload.auto_sync_interval_minutes)
+        if not 1 <= interval_minutes <= 1440:
+            raise HTTPException(
+                status_code=400,
+                detail="MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES 须为 1..1440 的整数。",
+            )
+        updates["MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES"] = str(interval_minutes)
+        scheduler_updates["interval_minutes"] = interval_minutes
+    _persist_env_updates(updates)
+    if scheduler_updates:
+        _update_watchlist_scheduler_state(scheduler_updates)
     return _moomoo_config_payload()
 
 
@@ -1212,9 +1640,223 @@ async def api_moomoo_test(payload: MoomooTestRequest | None = None):
     )
 
 
+@app.get("/api/moomoo/opend/status")
+async def api_moomoo_opend_status():
+    return await asyncio.to_thread(get_opend_status)
+
+
+@app.post("/api/moomoo/opend/start")
+async def api_moomoo_opend_start(payload: MoomooOpenDStartRequest | None = None):
+    req = payload or MoomooOpenDStartRequest()
+    if req.port is not None and not 1 <= int(req.port) <= 65535:
+        raise HTTPException(status_code=400, detail="OpenD 端口须为 1..65535 的整数。")
+    mode = req.mode.strip().lower() or "auto"
+    if mode not in {"gui", "cli", "auto"}:
+        raise HTTPException(status_code=400, detail="OpenD 模式仅支持 gui / cli / auto。")
+    settings = get_moomoo_settings()
+    return await asyncio.to_thread(
+        start_opend,
+        binary_path=req.binary_path.strip(),
+        mode=mode,
+        host=(req.host or "").strip() or settings["host"],
+        port=req.port if req.port is not None else settings["port"],
+    )
+
+
+@app.post("/api/moomoo/opend/stop")
+async def api_moomoo_opend_stop():
+    return await asyncio.to_thread(stop_opend)
+
+
+@app.post("/api/moomoo/install-sdk")
+async def api_moomoo_install_sdk(payload: MoomooInstallSdkRequest | None = None):
+    sdk = (payload.sdk if payload else "moomoo").strip().lower() or "moomoo"
+    if sdk not in {"moomoo", "futu"}:
+        raise HTTPException(status_code=400, detail="仅支持安装 moomoo-api 或 futu-api。")
+    return await asyncio.to_thread(install_moomoo_sdk, sdk)
+
+
+@app.get("/api/moomoo/kline/status")
+async def api_moomoo_kline_status(refresh: bool = Query(False)):
+    return await asyncio.to_thread(get_moomoo_kline_status, refresh_quota=refresh)
+
+
+def _execute_watchlist_sync(
+    *,
+    groups: list[str] | None,
+    us_only: bool,
+    equities_only: bool,
+    include_system_groups: bool,
+    replace: bool = True,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    fetched = fetch_moomoo_watchlist(
+        groups=groups,
+        us_only=us_only,
+        equities_only=equities_only,
+        include_system_groups=include_system_groups,
+        progress_cb=progress_cb,
+    )
+    if progress_cb is not None:
+        progress_cb(
+            {
+                "phase": "saving",
+                "wait_seconds": 0,
+                "message": "正在写入本地自选股缓存...",
+            }
+        )
+    saved = save_synced_watchlist(
+        fetched["groups"],
+        sync_meta={
+            "source": fetched.get("source", ""),
+            "host": fetched.get("host", ""),
+            "port": fetched.get("port", 0),
+            "synced_at_utc": fetched.get("synced_at_utc", ""),
+            "skipped": fetched.get("skipped", {}),
+            "warnings": fetched.get("warnings", []),
+        },
+        replace=replace,
+        store_path=WATCHLIST_PATH,
+    )
+    snapshot = get_watchlist_snapshot(WATCHLIST_PATH)
+    return {"fetched": fetched, "saved": saved, "snapshot": snapshot}
+
+
+async def _run_scheduled_watchlist_sync_once(
+    *, force: bool = False, now_utc: datetime | None = None
+) -> dict[str, Any]:
+    now_dt = now_utc or _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(timezone.utc)
+    now_str = _format_utc(now_dt)
+    state = _get_watchlist_scheduler_state()
+    enabled = bool(state.get("enabled"))
+    if not enabled and not force:
+        return {"status": "disabled"}
+    due, next_run = _is_watchlist_sync_due(
+        now_dt, state, last_synced_utc=_cached_watchlist_synced_at()
+    )
+    if not force and not due:
+        return {"status": "not_due", "next_run_utc": _format_utc(next_run)}
+    if not _WATCHLIST_SYNC_EXEC_LOCK.acquire(blocking=False):
+        return {"status": "busy"}
+    _update_watchlist_scheduler_state({"running": True})
+    try:
+        settings = get_moomoo_settings()
+        sdks = detect_moomoo_sdks()
+        sdk_pref = str(settings.get("sdk") or "moomoo").strip().lower()
+        if sdk_pref == "auto":
+            sdk_available = bool(sdks.get("moomoo") or sdks.get("futu"))
+            sdk_label = "moomoo / futu"
+        else:
+            sdk_available = bool(sdks.get(sdk_pref))
+            sdk_label = sdk_pref
+        if not sdk_available:
+            reason = f"未检测到 {sdk_label} SDK，已跳过定时同步。"
+            _update_watchlist_scheduler_state(
+                {
+                    "last_attempt_utc": now_str,
+                    "last_status": "skipped",
+                    "last_error": reason,
+                    "last_trigger": "scheduled",
+                }
+            )
+            return {"status": "skipped", "reason": reason}
+
+        host = settings.get("host")
+        port = settings.get("port")
+        try:
+            await asyncio.to_thread(check_opend_tcp, host, port, timeout=1.0)
+        except Exception as exc:
+            reason = f"Moomoo OpenD 不可达，已跳过定时同步：{exc}"
+            _update_watchlist_scheduler_state(
+                {
+                    "last_attempt_utc": now_str,
+                    "last_status": "skipped",
+                    "last_error": reason,
+                    "last_trigger": "scheduled",
+                }
+            )
+            return {"status": "skipped", "reason": reason}
+
+        try:
+            result = await asyncio.to_thread(
+                _execute_watchlist_sync,
+                groups=settings.get("groups") or [],
+                us_only=bool(settings.get("us_only", True)),
+                equities_only=bool(settings.get("equities_only", True)),
+                include_system_groups=bool(settings.get("include_system_groups", False)),
+                replace=True,
+            )
+        except Exception as exc:
+            _update_watchlist_scheduler_state(
+                {
+                    "last_attempt_utc": now_str,
+                    "last_status": "error",
+                    "last_error": str(exc),
+                    "last_trigger": "scheduled",
+                }
+            )
+            return {"status": "error", "error": str(exc)}
+
+        _update_watchlist_scheduler_state(
+            {
+                "last_run_utc": now_str,
+                "last_attempt_utc": now_str,
+                "last_status": "ok",
+                "last_error": "",
+                "last_trigger": "scheduled",
+            }
+        )
+        return {"status": "ok", **result}
+    finally:
+        _update_watchlist_scheduler_state({"running": False})
+        _WATCHLIST_SYNC_EXEC_LOCK.release()
+
+
 @app.get("/api/watchlist")
 async def api_watchlist_get(group: str | None = Query(None)):
-    return await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH, group)
+    snapshot = await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH, group)
+    last_sync = snapshot.get("last_sync") if isinstance(snapshot, dict) else None
+    last_synced_utc = (
+        last_sync.get("synced_at_utc") if isinstance(last_sync, dict) else None
+    )
+    snapshot["scheduler"] = _get_watchlist_scheduler_state(
+        last_synced_utc=last_synced_utc
+    )
+    return snapshot
+
+
+@app.get("/api/watchlist/scheduler")
+def api_watchlist_scheduler_get():
+    return _get_watchlist_scheduler_state()
+
+
+@app.post("/api/watchlist/scheduler")
+def api_watchlist_scheduler_post(payload: WatchlistSchedulerUpdateRequest):
+    if not 1 <= int(payload.interval_minutes) <= 1440:
+        raise HTTPException(
+            status_code=400,
+            detail="定时同步间隔须为 1..1440 的整数分钟。",
+        )
+    interval_minutes = int(payload.interval_minutes)
+    _persist_env_updates(
+        {
+            "MOOMOO_WATCHLIST_AUTO_SYNC": str(bool(payload.enabled)).lower(),
+            "MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES": str(interval_minutes),
+        }
+    )
+    _update_watchlist_scheduler_state(
+        {"enabled": bool(payload.enabled), "interval_minutes": interval_minutes}
+    )
+    return _get_watchlist_scheduler_state()
+
+
+@app.get("/api/watchlist/sync/progress")
+def api_watchlist_sync_progress():
+    return _get_watchlist_sync_progress()
 
 
 @app.post("/api/watchlist/sync")
@@ -1226,31 +1868,96 @@ async def api_watchlist_sync(payload: WatchlistSyncRequest | None = None):
     equities_only = (
         req.equities_only if req.equities_only is not None else settings["equities_only"]
     )
+    include_system_groups = (
+        req.include_system_groups
+        if req.include_system_groups is not None
+        else settings["include_system_groups"]
+    )
+
+    if not _WATCHLIST_SYNC_EXEC_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=409,
+            detail="自选股正在同步中，请稍候完成再试。",
+        )
+
+    def progress_cb(update: dict[str, Any]) -> None:
+        _update_watchlist_sync_progress(update)
+
+    _update_watchlist_scheduler_state({"running": True})
+    _reset_watchlist_sync_progress()
+    now_str = _format_utc(_utc_now())
     try:
-        fetched = await asyncio.to_thread(
-            fetch_moomoo_watchlist,
+        result = await asyncio.to_thread(
+            _execute_watchlist_sync,
             groups=groups,
             us_only=us_only,
             equities_only=equities_only,
+            include_system_groups=include_system_groups,
+            replace=req.replace,
+            progress_cb=progress_cb,
         )
+        snapshot = result["snapshot"]
+        saved = result["saved"]
+        _update_watchlist_sync_progress(
+            {
+                "phase": "done",
+                "current_group": "",
+                "wait_seconds": 0,
+                "message": (
+                    f"同步完成 · 分组 {snapshot.get('counts', {}).get('groups', 0)}"
+                    f" · 标的 {snapshot.get('counts', {}).get('symbols', 0)}"
+                ),
+            }
+        )
+        _update_watchlist_scheduler_state(
+            {
+                "last_run_utc": now_str,
+                "last_attempt_utc": now_str,
+                "last_status": "ok",
+                "last_error": "",
+                "last_trigger": "manual",
+            }
+        )
+        snapshot["scheduler"] = _get_watchlist_scheduler_state()
+        return {"snapshot": snapshot, "sync": saved["last_sync"]}
     except (ConnectionError, RuntimeError, ValueError) as exc:
+        _update_watchlist_sync_progress(
+            {
+                "phase": "error",
+                "wait_seconds": 0,
+                "message": f"同步失败: {exc}",
+            }
+        )
+        _update_watchlist_scheduler_state(
+            {
+                "last_attempt_utc": now_str,
+                "last_status": "error",
+                "last_error": str(exc),
+                "last_trigger": "manual",
+            }
+        )
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    saved = await asyncio.to_thread(
-        save_synced_watchlist,
-        fetched["groups"],
-        sync_meta={
-            "source": fetched.get("source", ""),
-            "host": fetched.get("host", ""),
-            "port": fetched.get("port", 0),
-            "synced_at_utc": fetched.get("synced_at_utc", ""),
-            "skipped": fetched.get("skipped", {}),
-            "warnings": fetched.get("warnings", []),
-        },
-        replace=req.replace,
-        store_path=WATCHLIST_PATH,
-    )
-    snapshot = await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
-    return {"snapshot": snapshot, "sync": saved["last_sync"]}
+    except Exception as exc:
+        _update_watchlist_sync_progress(
+            {
+                "phase": "error",
+                "wait_seconds": 0,
+                "message": f"同步失败: {exc}",
+            }
+        )
+        _update_watchlist_scheduler_state(
+            {
+                "last_attempt_utc": now_str,
+                "last_status": "error",
+                "last_error": str(exc),
+                "last_trigger": "manual",
+            }
+        )
+        raise HTTPException(status_code=500, detail=f"同步失败: {exc}") from exc
+    finally:
+        _update_watchlist_sync_progress({"running": False})
+        _update_watchlist_scheduler_state({"running": False})
+        _WATCHLIST_SYNC_EXEC_LOCK.release()
 
 
 @app.post("/api/watchlist/import")
@@ -1362,6 +2069,22 @@ def _detect_screen_intent(text: str) -> tuple[bool, str, str]:
     return True, universe, strategy
 
 
+def _match_watchlist_group_name(text: str, snapshot: dict[str, Any]) -> str:
+    groups = snapshot.get("groups") if isinstance(snapshot.get("groups"), dict) else {}
+    candidates: list[str] = []
+    for name, entry in groups.items():
+        if not isinstance(entry, dict):
+            continue
+        group_type = str(entry.get("group_type") or "").lower()
+        if "custom" in group_type or "manual" in group_type or group_type == "1":
+            candidates.append(str(name))
+    low = text.lower()
+    for name in sorted(candidates, key=lambda item: len(item), reverse=True):
+        if name.strip() and name.strip().lower() in low:
+            return name
+    return ""
+
+
 def _detect_backtest_intent(text: str) -> tuple[bool, str]:
     low = text.lower()
     if not any(k in low for k in ("回测", "backtest", "策略测试", "夏普", "收益率")):
@@ -1381,6 +2104,13 @@ def _detect_backtest_intent(text: str) -> tuple[bool, str]:
 def _detect_alert_intent(text: str) -> bool:
     low = text.lower()
     return any(k in low for k in ("预警", "提醒", "报警", "alert"))
+
+
+def _detect_opend_intent(text: str) -> bool:
+    low = text.lower()
+    has_target = any(k in low for k in ("moomoo", "opend"))
+    has_action = any(k in low for k in ("配置", "启动", "连接", "安装", "状态"))
+    return has_target and has_action
 
 
 def _llm_http_request(
@@ -1620,6 +2350,10 @@ async def api_agent_chat(req: AgentChatRequest):
                 empty_watchlist = False
                 if universe == "watchlist":
                     snapshot = await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
+                    matched_group = _match_watchlist_group_name(user_msg, snapshot)
+                    if matched_group:
+                        universe = f"watchlist:{matched_group}"
+                        yield step_sse(f"识别到自选分组「{matched_group}」，仅扫描该分组...")
                     if not snapshot.get("all_symbols"):
                         empty_watchlist = True
                         yield step_sse("本地自选股列表为空，请先同步 Moomoo 自选股或手动导入代码。")
@@ -1671,6 +2405,18 @@ async def api_agent_chat(req: AgentChatRequest):
                 al_res = await asyncio.to_thread(check_alerts, ALERTS_PATH, STATE_PATH, True, False, OUTPUTS_DIR)
                 tool_sections.append(f"### 预警检查结果\n{json.dumps(sanitize_records([al_res])[0], ensure_ascii=False)}")
                 deterministic_parts.append(format_alerts_markdown(al_res))
+
+            # 6. Moomoo OpenD environment diagnosis
+            if _detect_opend_intent(user_msg):
+                yield step_sse("检查 Moomoo OpenD 本机环境、进程与网关状态...")
+                try:
+                    opend_status = await asyncio.to_thread(get_opend_status)
+                except Exception as exc:
+                    opend_status = {"error": str(exc)}
+                tool_sections.append(
+                    f"### Moomoo OpenD 诊断\n{json.dumps(sanitize_records([opend_status])[0], ensure_ascii=False)}"
+                )
+                deterministic_parts.append(format_opend_status_markdown(opend_status))
 
             cfg = _llm_settings()
             if _is_llm_ready(cfg):

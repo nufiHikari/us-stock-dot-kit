@@ -115,17 +115,42 @@ def clear_ohlcv_cache() -> None:
 def get_data_source_settings() -> dict[str, Any]:
     """Read active market data source configuration from environment variables."""
     source = os.getenv("DATA_SOURCE", "auto").strip().lower() or "auto"
-    if source not in {"auto", "alpaca", "yfinance"}:
+    if source not in {"auto", "moomoo", "alpaca", "yfinance"}:
         source = "auto"
     feed = os.getenv("ALPACA_DATA_FEED", "iex").strip().lower() or "iex"
     if feed not in {"iex", "sip"}:
         feed = "iex"
+
+    autype = os.getenv("MOOMOO_KLINE_AUTYPE", "qfq").strip().lower() or "qfq"
+    if autype not in {"qfq", "hfq", "none"}:
+        autype = "qfq"
+    session = os.getenv("MOOMOO_KLINE_SESSION", "eth").strip().lower() or "eth"
+    if session not in {"eth", "all"}:
+        session = "eth"
+    try:
+        max_subs = int(os.getenv("MOOMOO_KLINE_MAX_SUBS", "40"))
+    except (TypeError, ValueError):
+        max_subs = 40
+    max_subs = max(5, min(200, max_subs))
     return {
         "source": source,
         "alpaca_api_key": os.getenv("ALPACA_API_KEY", "").strip(),
         "alpaca_api_secret": os.getenv("ALPACA_API_SECRET", "").strip(),
         "alpaca_feed": feed,
+        "moomoo_kline_enabled": _env_bool("MOOMOO_KLINE_ENABLED", True),
+        "moomoo_kline_autype": autype,
+        "moomoo_kline_session": session,
+        "moomoo_kline_max_subs": max_subs,
+        "moomoo_kline_stream": _env_bool("MOOMOO_KLINE_STREAM", True),
     }
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not str(raw).strip():
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
 
 
 def _period_to_start_iso(period: str) -> str:
@@ -338,73 +363,244 @@ def _fetch_yfinance_ohlcv(
     return df, clamped_period
 
 
+_USAGE_VALUES = {"interactive", "alert", "batch"}
+
+
+def _is_moomoo_symbol(symbol: str) -> bool:
+    try:
+        from tvdot.moomoo_kline import is_moomoo_kline_symbol
+
+        return bool(is_moomoo_kline_symbol(symbol))
+    except Exception:
+        return False
+
+
+def _moomoo_available() -> bool:
+    try:
+        from tvdot.moomoo_kline import get_moomoo_kline_manager
+
+        return bool(get_moomoo_kline_manager().is_available())
+    except Exception:
+        return False
+
+
+def _ttl_for(source: str, interval: str) -> int:
+    if source == "moomoo":
+        if interval in FAST_INTRADAY_INTERVALS:
+            return 3
+        if interval in INTRADAY_INTERVALS:
+            return 10
+        return 30
+    if interval in FAST_INTRADAY_INTERVALS:
+        return 15
+    if interval in INTRADAY_INTERVALS:
+        return 60
+    return 300
+
+
+def _route_order(
+    pref: str,
+    clean_symbol: str,
+    usage: str,
+    *,
+    has_alpaca: bool,
+    is_crypto: bool,
+    moomoo_enabled: bool,
+) -> tuple[list[str], bool, str | None]:
+    """Return ``(attempt_order, strict_moomoo, fallback_reason)``."""
+
+    alpaca_ok = has_alpaca and not is_crypto
+    fallback_alpaca = ["alpaca", "yfinance"] if alpaca_ok else ["yfinance"]
+    moomoo_symbol = _is_moomoo_symbol(clean_symbol)
+
+    if usage == "batch":
+        return fallback_alpaca, False, None
+
+    if pref == "moomoo":
+        if moomoo_symbol:
+            return ["moomoo"], True, None
+        target = "Alpaca/Yahoo" if alpaca_ok else "Yahoo Finance"
+        return fallback_alpaca, False, (
+            f"{clean_symbol} 不属于美股正股/ETF，已自动使用 {target}"
+        )
+    if pref == "alpaca":
+        return ["alpaca"], False, None
+    if pref == "yfinance":
+        return ["yfinance"], False, None
+
+    # auto
+    if moomoo_symbol and moomoo_enabled and _moomoo_available():
+        return (["moomoo", "alpaca", "yfinance"] if alpaca_ok else ["moomoo", "yfinance"]), False, None
+    reason = None
+    if not moomoo_symbol and moomoo_enabled:
+        target = "Alpaca/Yahoo" if alpaca_ok else "Yahoo Finance"
+        reason = f"{clean_symbol} 不属于美股正股/ETF，已自动使用 {target}"
+    return fallback_alpaca, False, reason
+
+
+def _moomoo_result(
+    clean_symbol: str,
+    req_period: str,
+    clean_interval: str,
+    prepost: bool,
+    fallback_reason: str | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    from tvdot.moomoo_kline import get_moomoo_kline_manager
+
+    df, mm_meta = get_moomoo_kline_manager().fetch_ohlcv_with_meta(
+        clean_symbol, period=req_period, interval=clean_interval, prepost=prepost
+    )
+    meta = {
+        "source_used": "moomoo",
+        "feed": mm_meta.get("feed", "opend"),
+        "realtime_capable": bool(mm_meta.get("realtime_capable", False)),
+        "moomoo_method": mm_meta.get("moomoo_method"),
+        "requested_period": req_period,
+        "effective_period": mm_meta.get("effective_period", req_period),
+        "clamped": bool(mm_meta.get("clamped", False)),
+        "fallback_reason": fallback_reason,
+    }
+    return df, meta
+
+
+def _alpaca_result(
+    clean_symbol: str,
+    req_period: str,
+    clean_interval: str,
+    prepost: bool,
+    cfg: dict[str, Any],
+    fallback_reason: str | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    df = _fetch_alpaca_ohlcv(
+        clean_symbol, period=req_period, interval=clean_interval, prepost=prepost
+    )
+    meta = {
+        "source_used": "alpaca",
+        "feed": cfg["alpaca_feed"],
+        "realtime_capable": False,
+        "moomoo_method": None,
+        "requested_period": req_period,
+        "effective_period": req_period,
+        "clamped": False,
+        "fallback_reason": fallback_reason,
+    }
+    return df, meta
+
+
+def _yfinance_result(
+    clean_symbol: str,
+    req_period: str,
+    clean_interval: str,
+    prepost: bool,
+    fallback_reason: str | None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    df, eff_period = _fetch_yfinance_ohlcv(clean_symbol, req_period, clean_interval, prepost)
+    meta = {
+        "source_used": "yfinance",
+        "feed": "yahoo",
+        "realtime_capable": False,
+        "moomoo_method": None,
+        "requested_period": req_period,
+        "effective_period": eff_period,
+        "clamped": eff_period != req_period,
+        "fallback_reason": fallback_reason,
+    }
+    return df, meta
+
+
 def fetch_ohlcv_with_meta(
     symbol: str,
     period: str = "6mo",
     interval: str = "1d",
     prepost: bool = False,
     source: str | None = None,
+    usage: str = "interactive",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Fetch OHLCV data using Alpaca (when configured) or Yahoo Finance, returning (df, metadata)."""
+    """Fetch OHLCV data with scenario-aware Moomoo / Alpaca / Yahoo routing."""
+
     clean_symbol = symbol.strip().upper().split(":")[-1]
     clean_interval = interval.strip().lower()
     if clean_interval == "1w":
         clean_interval = "1wk"
     req_period = period.strip().lower()
+    usage_key = str(usage or "interactive").strip().lower()
+    if usage_key not in _USAGE_VALUES:
+        usage_key = "interactive"
 
     cfg = get_data_source_settings()
     pref = (source or cfg["source"]).strip().lower()
+    if pref not in {"auto", "moomoo", "alpaca", "yfinance"}:
+        pref = "auto"
     has_alpaca = bool(cfg["alpaca_api_key"] and cfg["alpaca_api_secret"])
     is_crypto = clean_symbol.endswith("-USD")
-    try_alpaca = has_alpaca and not is_crypto and pref in {"auto", "alpaca"}
+    order, strict_moomoo, fallback_reason = _route_order(
+        pref,
+        clean_symbol,
+        usage_key,
+        has_alpaca=has_alpaca,
+        is_crypto=is_crypto,
+        moomoo_enabled=bool(cfg["moomoo_kline_enabled"]),
+    )
 
-    if clean_interval in FAST_INTRADAY_INTERVALS:
-        ttl = 15
-    elif clean_interval in INTRADAY_INTERVALS:
-        ttl = 60
-    else:
-        ttl = 300
-
-    source_tag = f"alpaca:{cfg['alpaca_feed']}" if try_alpaca else "yfinance"
-    cache_key = ("ohlcv_v2", source_tag, clean_symbol, req_period, clean_interval, bool(prepost))
+    cache_key = (
+        "ohlcv_v3",
+        tuple(order),
+        usage_key,
+        clean_symbol,
+        req_period,
+        clean_interval,
+        bool(prepost),
+    )
     cached = _cache_get(cache_key)
     if cached is not None:
         cached_df, cached_meta = cached
         return cached_df.copy(), dict(cached_meta)
 
-    fallback_reason: str | None = None
-    if try_alpaca:
+    last_error: Exception | None = None
+    for idx, route in enumerate(order):
         try:
-            df = _fetch_alpaca_ohlcv(clean_symbol, period=req_period, interval=clean_interval, prepost=prepost)
-            if not df.empty:
-                meta = {
-                    "source_used": "alpaca",
-                    "feed": cfg["alpaca_feed"],
-                    "requested_period": req_period,
-                    "effective_period": req_period,
-                    "clamped": False,
-                    "fallback_reason": None,
-                }
-                _cache_set(cache_key, (df, meta), ttl)
-                return df.copy(), dict(meta)
-            fallback_reason = f"Alpaca 未返回 {clean_symbol} 数据，已回退 Yahoo Finance"
+            if route == "moomoo":
+                df, meta = _moomoo_result(
+                    clean_symbol, req_period, clean_interval, prepost, fallback_reason
+                )
+                if df.empty:
+                    raise RuntimeError(f"Moomoo 未返回 {clean_symbol} 数据")
+            elif route == "alpaca":
+                df, meta = _alpaca_result(
+                    clean_symbol, req_period, clean_interval, prepost, cfg, fallback_reason
+                )
+                if df.empty:
+                    raise RuntimeError(f"Alpaca 未返回 {clean_symbol} 数据")
+            else:
+                df, meta = _yfinance_result(
+                    clean_symbol, req_period, clean_interval, prepost, fallback_reason
+                )
+                if df.empty:
+                    # Yahoo's strict mode historically returns an empty frame rather than raising.
+                    if pref == "yfinance":
+                        _cache_set(cache_key, (df, meta), _ttl_for("yfinance", clean_interval))
+                    return df.copy(), dict(meta)
+            meta["fallback_reason"] = fallback_reason
+            _cache_set(cache_key, (df, meta), _ttl_for(route, clean_interval))
+            return df.copy(), dict(meta)
         except Exception as exc:
-            if pref == "alpaca":
+            last_error = exc
+            is_last = idx == len(order) - 1
+            if route == "moomoo" and (strict_moomoo or is_last):
+                raise RuntimeError(
+                    f"Moomoo OpenD K 线不可用：{exc}。请启动 OpenD 或切换到 Alpaca/Yahoo 数据源。"
+                ) from exc
+            if route == "alpaca" and (pref == "alpaca" or is_last):
                 raise
-            fallback_reason = f"{exc}（已自动回退 Yahoo Finance）"
+            if route == "yfinance" and is_last:
+                raise
+            target = "Alpaca/Yahoo" if has_alpaca and not is_crypto else "Yahoo Finance"
+            reason = f"{exc}（已自动回退 {target}）"
+            fallback_reason = f"{fallback_reason}；{reason}" if fallback_reason else reason
 
-    df, eff_period = _fetch_yfinance_ohlcv(clean_symbol, req_period, clean_interval, prepost)
-    meta = {
-        "source_used": "yfinance",
-        "feed": "yahoo",
-        "requested_period": req_period,
-        "effective_period": eff_period,
-        "clamped": eff_period != req_period,
-        "fallback_reason": fallback_reason,
-    }
-    if not df.empty:
-        _cache_set(cache_key, (df, meta), ttl)
-    return df.copy(), dict(meta)
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"未能获取 {clean_symbol} 的行情数据。")
 
 
 def fetch_ohlcv(
@@ -412,10 +608,20 @@ def fetch_ohlcv(
     period: str = "6mo",
     interval: str = "1d",
     prepost: bool = False,
+    source: str | None = None,
+    usage: str = "interactive",
 ) -> pd.DataFrame:
-    """Fetch OHLCV data for a ticker with TTL caching and optional Alpaca / resampling."""
-    df, _ = fetch_ohlcv_with_meta(symbol, period=period, interval=interval, prepost=prepost)
+    """Fetch OHLCV data for a ticker with TTL caching and scenario-aware routing."""
+    df, _ = fetch_ohlcv_with_meta(
+        symbol,
+        period=period,
+        interval=interval,
+        prepost=prepost,
+        source=source,
+        usage=usage,
+    )
     return df
+
 
 
 def resolve_symbols(universe: str | None = None, symbols: str | None = None) -> list[str]:

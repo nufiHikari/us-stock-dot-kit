@@ -128,6 +128,65 @@ class DiscoveryTests(unittest.TestCase):
             self.assertTrue(models[0]["supports_effort"])
             self.assertTrue(models[1]["supports_effort"])
 
+    def test_codex_cli_path_priority(self):
+        custom_path = "/test/custom/codex"
+        path_binary = "/test/path/codex"
+        env_candidate = "~/configured/codex"
+        env_binary = "/test/home/configured/codex"
+        local_candidate = "~/.local/bin/codex"
+        local_binary = "/test/home/.local/bin/codex"
+        executables = {
+            custom_path: custom_path,
+            env_candidate: env_binary,
+            local_candidate: local_binary,
+        }
+
+        with (
+            patch.dict(os.environ, {"CODEX_CLI_PATH": f"  {env_candidate}  "}, clear=True),
+            patch.object(local_agents.shutil, "which", return_value=path_binary) as which,
+            patch.object(Path, "glob", return_value=[]),
+            patch.object(
+                local_agents, "_executable_path", side_effect=lambda path: executables.get(path, "")
+            ),
+        ):
+            self.assertEqual(local_agents.detect_agent_binary("codex", custom_path), custom_path)
+            which.assert_not_called()
+            self.assertEqual(local_agents.detect_agent_binary("codex"), path_binary)
+
+            which.return_value = None
+            self.assertEqual(local_agents.detect_agent_binary("codex"), env_binary)
+
+            del executables[env_candidate]
+            self.assertEqual(local_agents.detect_agent_binary("codex"), local_binary)
+
+    def test_codex_linux_desktop_zed_and_plugin_fallback_priority(self):
+        desktop = "/usr/lib/chatgpt/resources/codex"
+        zed = "~/.local/share/zed/external_agents/registry/npx/codex-acp/node_modules/.bin/codex"
+        plugin = "~/.codex/plugins/.plugin-appserver/codex"
+        zed_binary = zed.replace("~", "/test/home", 1)
+        plugin_binary = plugin.replace("~", "/test/home", 1)
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(local_agents.shutil, "which", return_value=None),
+            patch.object(Path, "glob", return_value=[]),
+        ):
+            for found, expected in (
+                ({desktop: desktop, zed: zed_binary, plugin: plugin_binary}, desktop),
+                ({zed: zed_binary, plugin: plugin_binary}, zed_binary),
+                ({plugin: plugin_binary}, plugin_binary),
+                ({}, ""),
+            ):
+                with (
+                    self.subTest(expected=expected),
+                    patch.object(
+                        local_agents, "_executable_path", side_effect=lambda path: found.get(path, "")
+                    ) as executable_path,
+                ):
+                    self.assertEqual(local_agents.detect_agent_binary("codex"), expected)
+                    for call in executable_path.call_args_list:
+                        self.assertIsInstance(call.args[0], str)
+
 
 class ParserTests(unittest.TestCase):
     def test_antigravity_deltas_and_result_fallback(self):

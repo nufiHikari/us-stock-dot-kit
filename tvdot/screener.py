@@ -10,7 +10,7 @@ from typing import Any
 import pandas as pd
 
 from tvdot.indicators import compute_indicators, compute_signal_summary
-from tvdot.market_data import fetch_ohlcv, resolve_symbols
+from tvdot.market_data import fetch_ohlcv, get_data_source_settings, resolve_symbols
 
 STRATEGIES: dict[str, str] = {
     "all": "All tickers ranked by technical score",
@@ -175,7 +175,7 @@ def _build_env(ind: pd.DataFrame, summary: dict[str, Any]) -> dict[str, Any]:
 
 def _scan_one(symbol: str, period: str, interval: str, strategy: str, expr: str | None) -> dict[str, Any] | None:
     try:
-        df = fetch_ohlcv(symbol, period=period, interval=interval)
+        df = fetch_ohlcv(symbol, period=period, interval=interval, usage="batch")
         if df.empty or len(df) < 25:
             return None
         ind = compute_indicators(df)
@@ -210,6 +210,17 @@ def screen_us_stocks(
             import tvscreener as tvs  # type: ignore  # noqa: F401
         except ImportError:
             note = "Optional package 'tvscreener' is not installed; falling back to yfinance scanner."
+
+    ds_cfg = get_data_source_settings()
+    moomoo_active = ds_cfg["source"] == "moomoo" or (
+        ds_cfg["source"] == "auto" and bool(ds_cfg["moomoo_kline_enabled"])
+    )
+    if moomoo_active:
+        guard_note = (
+            "批量选股已自动绕开 Moomoo OpenD，改用 Alpaca/Yahoo，"
+            "以保护 30 天历史 K 线额度与频控。"
+        )
+        note = f"{note} {guard_note}".strip() if note else guard_note
 
     tickers = resolve_symbols(universe=universe, symbols=symbols)
     results: list[dict[str, Any]] = []

@@ -1,4 +1,6 @@
+import asyncio
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import importlib.util
 from io import StringIO
 import json
@@ -401,15 +403,20 @@ class MoomooSyncFetchTests(unittest.TestCase):
             def OpenQuoteContext(host, port):
                 return context
 
+        sleeps = []
         with (
             patch.object(moomoo_sync, "check_opend_tcp"),
             patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", FakeModule)),
-            patch.object(moomoo_sync.time, "sleep") as sleep,
         ):
-            result = moomoo_sync.fetch_moomoo_watchlist(host="127.0.0.1", port=11111)
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                host="127.0.0.1",
+                port=11111,
+                groups=["美股核心", "失败组"],
+                sleep_fn=sleeps.append,
+            )
 
         self.assertEqual(context.security_calls, ["美股核心", "失败组"])
-        sleep.assert_called_once_with(0.25)
+        self.assertEqual(sleeps, [0.25])
         self.assertTrue(context.closed)
         self.assertEqual(result["skipped"], {"non_us": 1, "non_equity": 1, "invalid": 1})
         self.assertEqual(result["group_count"], 1)
@@ -624,6 +631,10 @@ class WebMoomooApiTests(unittest.TestCase):
         self.assertEqual(payload["sync"]["warnings"], ["分组 失败组 拉取失败: denied"])
         fetch.assert_called_once()
         self.assertEqual(fetch.call_args.kwargs["groups"], ["美股核心"])
+        self.assertTrue(callable(fetch.call_args.kwargs["progress_cb"]))
+        progress = self.client.get("/api/watchlist/sync/progress").json()
+        self.assertFalse(progress["running"])
+        self.assertEqual(progress["phase"], "done")
         self.assertTrue(self.watchlist_path.exists())
 
     def test_sync_connection_error_returns_400(self):
@@ -965,3 +976,806 @@ class MoomooMcpToolTests(unittest.TestCase):
             text = mcp_server.us_stock_watchlist("sync")
         self.assertIn("同步失败", text)
         self.assertIn("OpenD", text)
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class _StaticContext:
+    def __init__(self, group_rows, items_by_group, rate_error_group=None, rate_error_times=0):
+        self.group_rows = group_rows
+        self.items_by_group = items_by_group
+        self.rate_error_group = rate_error_group
+        self.rate_error_times = rate_error_times
+        self.rate_errors_left = rate_error_times
+        self.security_calls = []
+        self.closed = False
+
+    def get_user_security_group(self, group_type=None):
+        return 0, pd.DataFrame(self.group_rows)
+
+    def get_user_security(self, group_name):
+        self.security_calls.append(group_name)
+        if self.rate_error_group == group_name and self.rate_errors_left > 0:
+            self.rate_errors_left -= 1
+            return 1, "获取自选股分组频率太高，请求失败，每30秒最多10次。"
+        return 0, pd.DataFrame(self.items_by_group.get(group_name, []))
+
+    def close(self):
+        self.closed = True
+
+
+def _static_module(context):
+    class FakeModule:
+        RET_OK = 0
+        UserSecurityGroupType = _FakeGroupType
+
+        @staticmethod
+        def OpenQuoteContext(host, port):
+            return context
+
+    return FakeModule
+
+
+def _item(symbol):
+    return {"code": f"US.{symbol}", "name": symbol, "stock_type": "STOCK"}
+
+
+class MoomooSyncRateLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+
+    def test_more_than_nine_groups_triggers_sliding_window_wait(self):
+        group_rows = [
+            {"group_name": f"G{i}", "group_type": "CUSTOM"}
+            for i in range(10)
+        ]
+        items = {f"G{i}": [_item(f"A{i}")] for i in range(10)}
+        context = _StaticContext(group_rows, items)
+        clock = _Clock()
+        progress = []
+
+        with (
+            patch.object(moomoo_sync, "check_opend_tcp"),
+            patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", _static_module(context))),
+        ):
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                include_system_groups=False,
+                progress_cb=progress.append,
+                sleep_fn=clock.sleep,
+                clock_fn=clock.time,
+                rate_limit_max_calls=9,
+                rate_limit_window_seconds=31.0,
+            )
+
+        self.assertEqual(context.security_calls, [f"G{i}" for i in range(10)])
+        self.assertEqual(sorted(result["groups"]), [f"G{i}" for i in range(10)])
+        self.assertTrue(any(seconds >= 28.0 for seconds in clock.sleeps), clock.sleeps)
+        waits = [entry for entry in progress if entry.get("phase") == "rate_limit"]
+        self.assertTrue(waits)
+        self.assertGreaterEqual(waits[0]["wait_seconds"], 1)
+        self.assertIn("限频", waits[0]["message"])
+        self.assertEqual(progress[-1]["phase"], "done")
+        self.assertTrue(context.closed)
+
+    def test_rate_limit_error_retries_after_cooldown(self):
+        context = _StaticContext(
+            [{"group_name": "Robotics", "group_type": "CUSTOM"}],
+            {"Robotics": [_item("NVDA")]},
+            rate_error_group="Robotics",
+            rate_error_times=1,
+        )
+        clock = _Clock()
+        progress = []
+
+        with (
+            patch.object(moomoo_sync, "check_opend_tcp"),
+            patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", _static_module(context))),
+        ):
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                include_system_groups=False,
+                progress_cb=progress.append,
+                sleep_fn=clock.sleep,
+                clock_fn=clock.time,
+            )
+
+        self.assertEqual(context.security_calls, ["Robotics", "Robotics"])
+        self.assertIn("Robotics", result["groups"])
+        self.assertEqual(result["groups"]["Robotics"]["items"][0]["symbol"], "NVDA")
+        self.assertTrue(any(seconds >= 31.0 for seconds in clock.sleeps), clock.sleeps)
+        self.assertTrue(any("冷却" in entry.get("message", "") for entry in progress))
+        self.assertEqual(result["warnings"], [])
+
+
+class MoomooSyncGroupSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+
+    def _context(self):
+        rows = [
+            {"group_name": "美股", "group_type": "SYSTEM"},
+            {"group_name": "期权", "group_type": "SYSTEM"},
+            {"group_name": "Robotics", "group_type": "CUSTOM"},
+            {"group_name": "Power", "group_type": "CUSTOM"},
+            {"group_name": "Semi ", "group_type": "CUSTOM"},
+            {"group_name": "全部", "group_type": "SYSTEM"},
+        ]
+        items = {
+            "美股": [],
+            "期权": [_item("SPY")],
+            "Robotics": [_item("NVDA")],
+            "Power": [],
+            "Semi ": [_item("AMD")],
+            "全部": [_item("QQQ")],
+        }
+        return _StaticContext(rows, items)
+
+    def test_default_mode_custom_first_and_single_us_fallback(self):
+        context = self._context()
+        with (
+            patch.object(moomoo_sync, "check_opend_tcp"),
+            patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", _static_module(context))),
+        ):
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                groups=None,
+                include_system_groups=False,
+                sleep_fn=lambda _seconds: None,
+            )
+
+        self.assertEqual(context.security_calls, ["Robotics", "Power", "Semi ", "美股"])
+        self.assertEqual(list(result["groups"]), ["Robotics", "Power", "Semi "])
+        self.assertEqual(result["groups"]["Robotics"]["group_type"], "CUSTOM")
+        self.assertEqual(result["groups"]["Power"]["items"], [])
+        self.assertNotIn("美股", result["groups"])
+        self.assertNotIn("期权", result["groups"])
+        self.assertNotIn("全部", result["groups"])
+
+    def test_include_system_groups_keeps_all_system_groups(self):
+        context = self._context()
+        with (
+            patch.object(moomoo_sync, "check_opend_tcp"),
+            patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", _static_module(context))),
+        ):
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                groups=None,
+                include_system_groups=True,
+                sleep_fn=lambda _seconds: None,
+            )
+        self.assertEqual(
+            context.security_calls,
+            ["Robotics", "Power", "Semi ", "美股", "期权", "全部"],
+        )
+        self.assertEqual(
+            list(result["groups"]),
+            ["Robotics", "Power", "Semi ", "期权", "全部"],
+        )
+        self.assertEqual(result["groups"]["期权"]["group_type"], "SYSTEM")
+
+    def test_requested_group_name_with_whitespace_is_fuzzy_matched(self):
+        context = self._context()
+        with (
+            patch.object(moomoo_sync, "check_opend_tcp"),
+            patch.object(moomoo_sync, "load_quote_sdk", return_value=("moomoo", _static_module(context))),
+        ):
+            result = moomoo_sync.fetch_moomoo_watchlist(
+                groups=["Semi"], sleep_fn=lambda _seconds: None
+            )
+        self.assertEqual(context.security_calls, ["Semi "])
+        self.assertIn("Semi ", result["groups"])
+        self.assertEqual(result["groups"]["Semi "]["items"][0]["symbol"], "AMD")
+
+
+class WebMoomooProgressGroupTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.env_path = directory / ".env"
+        self.env_path.write_bytes(b"# test env\n")
+        self.watchlist_path = directory / "watchlists.json"
+        self.enterContext(patch.object(web_server, "ENV_PATH", self.env_path))
+        self.enterContext(patch.object(web_server, "WATCHLIST_PATH", self.watchlist_path))
+        self.enterContext(
+            patch.object(web_server, "CHAT_SESSIONS_PATH", directory / "copilot_sessions.json")
+        )
+        self.enterContext(patch.dict(os.environ, clear=True))
+        self.enterContext(patch.object(local_agents.shutil, "which", return_value=None))
+        self.client = TestClient(web_server.app)
+        self.addCleanup(self.client.close)
+
+    def test_progress_endpoint_returns_expected_structure(self):
+        response = self.client.get("/api/watchlist/sync/progress")
+        self.assertEqual(response.status_code, 200)
+        progress = response.json()
+        for key in (
+            "running",
+            "phase",
+            "current",
+            "total",
+            "current_group",
+            "synced_groups",
+            "failed_groups",
+            "wait_seconds",
+            "message",
+            "updated_at_utc",
+        ):
+            self.assertIn(key, progress)
+
+    def test_progress_callback_updates_shared_state(self):
+        web_server._update_watchlist_sync_progress(
+            {
+                "running": True,
+                "phase": "rate_limit",
+                "current": 9,
+                "total": 18,
+                "current_group": "Robotics",
+                "wait_seconds": 24,
+                "message": "等待限频恢复 (24s)...",
+            }
+        )
+        progress = self.client.get("/api/watchlist/sync/progress").json()
+        self.assertTrue(progress["running"])
+        self.assertEqual(progress["phase"], "rate_limit")
+        self.assertEqual(progress["current_group"], "Robotics")
+        self.assertEqual(progress["wait_seconds"], 24)
+        web_server._update_watchlist_sync_progress(
+            {"running": False, "phase": "idle", "wait_seconds": 0}
+        )
+
+    def test_copilot_matches_custom_group_name_case_insensitively(self):
+        watchlist.save_synced_watchlist(
+            {
+                "Robotics": {
+                    "group_type": "CUSTOM",
+                    "source": "moomoo",
+                    "items": [
+                        {
+                            "symbol": "NVDA",
+                            "raw_code": "US.NVDA",
+                            "name": "英伟达",
+                            "market": "US",
+                            "stock_type": "STOCK",
+                        }
+                    ],
+                },
+                "系统分组": {
+                    "group_type": "SYSTEM",
+                    "source": "moomoo",
+                    "items": [
+                        {
+                            "symbol": "SPY",
+                            "raw_code": "US.SPY",
+                            "name": "SPY",
+                            "market": "US",
+                            "stock_type": "ETF",
+                        }
+                    ],
+                },
+            },
+            sync_meta={},
+            store_path=self.watchlist_path,
+        )
+        payload = {
+            "universe": "watchlist:Robotics",
+            "strategy": "all",
+            "expr": None,
+            "scanned": 1,
+            "matched": 0,
+            "note": None,
+            "results": [],
+        }
+        with (
+            patch.object(web_server, "analyze_symbol", return_value={}),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "screen_us_stocks", return_value=payload) as screen,
+        ):
+            response = self.client.post(
+                "/api/agent/chat",
+                json={"message": "扫描我的自选股 robotics 分组", "symbol": "NVDA"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(screen.call_args.kwargs["universe"], "watchlist:Robotics")
+        self.assertIn("识别到自选分组", response.text)
+
+    def test_config_persists_include_system_groups(self):
+        response = self.client.post(
+            "/api/moomoo/config",
+            json={
+                "host": "127.0.0.1",
+                "port": 11111,
+                "sdk": "moomoo",
+                "include_system_groups": True,
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["include_system_groups"])
+        self.assertIn(
+            "MOOMOO_INCLUDE_SYSTEM_GROUPS=true",
+            self.env_path.read_text(encoding="utf-8"),
+        )
+
+
+class WatchlistAutoSyncTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.env_path = directory / ".env"
+        self.env_path.write_bytes(b"# auto sync test env\n")
+        self.watchlist_path = directory / "watchlists.json"
+        self.enterContext(patch.object(web_server, "ENV_PATH", self.env_path))
+        self.enterContext(patch.object(web_server, "WATCHLIST_PATH", self.watchlist_path))
+        self.enterContext(
+            patch.object(web_server, "CHAT_SESSIONS_PATH", directory / "copilot_sessions.json")
+        )
+        self.enterContext(patch.dict(os.environ, clear=True))
+        self.enterContext(patch.object(local_agents.shutil, "which", return_value=None))
+        self.enterContext(
+            patch.dict(
+                web_server._WATCHLIST_SCHEDULER_STATE,
+                {
+                    "enabled": True,
+                    "interval_minutes": 15,
+                    "running": False,
+                    "last_run_utc": None,
+                    "last_attempt_utc": None,
+                    "last_status": "idle",
+                    "last_error": "",
+                    "last_trigger": "",
+                    "next_run_utc": None,
+                },
+                clear=True,
+            )
+        )
+        self.client = TestClient(web_server.app)
+        self.addCleanup(self.client.close)
+
+    def _fetched(self):
+        return {
+            "source": "moomoo",
+            "host": "127.0.0.1",
+            "port": 11111,
+            "synced_at_utc": "2026-12-10T00:00:00Z",
+            "groups": {
+                "美股核心": {
+                    "group_type": "CUSTOM",
+                    "source": "moomoo",
+                    "items": [
+                        {
+                            "symbol": "NVDA",
+                            "raw_code": "US.NVDA",
+                            "name": "英伟达",
+                            "market": "US",
+                            "stock_type": "STOCK",
+                        }
+                    ],
+                }
+            },
+            "skipped": {"non_us": 0, "non_equity": 0, "invalid": 0},
+            "warnings": [],
+        }
+
+    def test_settings_auto_sync_defaults_and_clamp(self):
+        with patch.dict(os.environ, {}, clear=True):
+            settings = moomoo_sync.get_moomoo_settings()
+        self.assertTrue(settings["auto_sync_enabled"])
+        self.assertEqual(settings["auto_sync_interval_minutes"], 15)
+        for key in (
+            "host",
+            "port",
+            "sdk",
+            "groups",
+            "us_only",
+            "equities_only",
+            "opend_path",
+            "opend_mode",
+            "include_system_groups",
+        ):
+            self.assertIn(key, settings)
+
+        with patch.dict(
+            os.environ,
+            {
+                "MOOMOO_WATCHLIST_AUTO_SYNC": "false",
+                "MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES": "0",
+            },
+            clear=True,
+        ):
+            settings = moomoo_sync.get_moomoo_settings()
+        self.assertFalse(settings["auto_sync_enabled"])
+        self.assertEqual(settings["auto_sync_interval_minutes"], 1)
+
+        with patch.dict(
+            os.environ,
+            {"MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES": "9999"},
+            clear=True,
+        ):
+            settings = moomoo_sync.get_moomoo_settings()
+        self.assertEqual(settings["auto_sync_interval_minutes"], 1440)
+
+        with patch.dict(
+            os.environ,
+            {
+                "MOOMOO_WATCHLIST_AUTO_SYNC": "yes",
+                "MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES": "abc",
+            },
+            clear=True,
+        ):
+            settings = moomoo_sync.get_moomoo_settings()
+        self.assertTrue(settings["auto_sync_enabled"])
+        self.assertEqual(settings["auto_sync_interval_minutes"], 15)
+
+    def test_is_due_uses_latest_valid_reference(self):
+        now = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            web_server._is_watchlist_sync_due(
+                now, {"enabled": False, "interval_minutes": 15}
+            ),
+            (False, None),
+        )
+        self.assertEqual(
+            web_server._is_watchlist_sync_due(
+                now, {"enabled": True, "interval_minutes": 15}
+            ),
+            (True, now),
+        )
+
+        state = {"enabled": True, "interval_minutes": 15}
+        state["last_attempt_utc"] = "2026-12-09T23:50:00Z"
+        due, next_run = web_server._is_watchlist_sync_due(now, state)
+        self.assertFalse(due)
+        self.assertEqual(next_run, datetime(2026, 12, 10, 0, 5, tzinfo=timezone.utc))
+
+        state = {
+            "enabled": True,
+            "interval_minutes": 15,
+            "last_run_utc": "2026-12-09T23:00:00Z",
+        }
+        due, next_run = web_server._is_watchlist_sync_due(
+            now, state, "2026-12-09T23:55:00+00:00"
+        )
+        self.assertFalse(due)
+        self.assertEqual(next_run, datetime(2026, 12, 10, 0, 10, tzinfo=timezone.utc))
+        due, _next_run = web_server._is_watchlist_sync_due(
+            now, state, "2026-12-09T23:40:00Z"
+        )
+        self.assertTrue(due)
+
+        due, _next_run = web_server._is_watchlist_sync_due(
+            now, {"enabled": True, "interval_minutes": 15, "last_run_utc": "bad"}
+        )
+        self.assertTrue(due)
+
+    def test_scheduled_once_skips_without_sdk(self):
+        with (
+            patch.object(
+                web_server,
+                "detect_moomoo_sdks",
+                return_value={"moomoo": False, "futu": False},
+            ),
+            patch.object(web_server, "check_opend_tcp") as tcp,
+            patch.object(web_server, "fetch_moomoo_watchlist") as fetch,
+        ):
+            result = asyncio.run(
+                web_server._run_scheduled_watchlist_sync_once(force=True)
+            )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("SDK", result["reason"])
+        tcp.assert_not_called()
+        fetch.assert_not_called()
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "skipped")
+        self.assertEqual(state["last_trigger"], "scheduled")
+        self.assertTrue(state["last_attempt_utc"])
+        self.assertIn("SDK", state["last_error"])
+
+    def test_scheduled_once_waits_for_cached_sync_interval(self):
+        synced_at = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        self.watchlist_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "active_group": "ALL",
+                    "last_sync": {"synced_at_utc": synced_at},
+                    "groups": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(web_server, "detect_moomoo_sdks") as detect,
+            patch.object(web_server, "check_opend_tcp") as tcp,
+            patch.object(web_server, "fetch_moomoo_watchlist") as fetch,
+        ):
+            result = asyncio.run(web_server._run_scheduled_watchlist_sync_once())
+        self.assertEqual(result["status"], "not_due")
+        detect.assert_not_called()
+        tcp.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_scheduled_once_skips_when_opend_unreachable(self):
+        with (
+            patch.object(
+                web_server,
+                "detect_moomoo_sdks",
+                return_value={"moomoo": True, "futu": False},
+            ),
+            patch.object(
+                web_server,
+                "check_opend_tcp",
+                side_effect=ConnectionError("connection refused"),
+            ),
+            patch.object(web_server, "fetch_moomoo_watchlist") as fetch,
+        ):
+            result = asyncio.run(
+                web_server._run_scheduled_watchlist_sync_once(force=True)
+            )
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("OpenD", result["reason"])
+        fetch.assert_not_called()
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "skipped")
+        self.assertIn("OpenD", state["last_error"])
+
+    def test_scheduled_once_syncs_and_updates_state(self):
+        fetched = self._fetched()
+        saved = {"last_sync": {"added": ["NVDA"], "removed": []}}
+        snapshot = {"all_symbols": ["NVDA"], "counts": {"groups": 1, "symbols": 1}}
+        with (
+            patch.object(
+                web_server,
+                "detect_moomoo_sdks",
+                return_value={"moomoo": True, "futu": False},
+            ),
+            patch.object(web_server, "check_opend_tcp") as tcp,
+            patch.object(
+                web_server, "fetch_moomoo_watchlist", return_value=fetched
+            ) as fetch,
+            patch.object(
+                web_server, "save_synced_watchlist", return_value=saved
+            ) as save,
+            patch.object(
+                web_server, "get_watchlist_snapshot", return_value=snapshot
+            ),
+        ):
+            result = asyncio.run(
+                web_server._run_scheduled_watchlist_sync_once(force=True)
+            )
+        self.assertEqual(result["status"], "ok")
+        tcp.assert_called_once_with("127.0.0.1", 11111, timeout=1.0)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["groups"], [])
+        self.assertTrue(fetch.call_args.kwargs["us_only"])
+        self.assertTrue(fetch.call_args.kwargs["equities_only"])
+        self.assertFalse(fetch.call_args.kwargs["include_system_groups"])
+        self.assertIsNone(fetch.call_args.kwargs["progress_cb"])
+        self.assertTrue(save.call_args.kwargs["replace"])
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "ok")
+        self.assertEqual(state["last_trigger"], "scheduled")
+        self.assertEqual(state["last_error"], "")
+        self.assertEqual(state["last_run_utc"], state["last_attempt_utc"])
+        self.assertTrue(state["last_run_utc"])
+
+    def test_scheduled_once_skips_when_lock_busy_without_overwriting(self):
+        web_server._WATCHLIST_SYNC_EXEC_LOCK.acquire()
+        try:
+            with (
+                patch.object(
+                    web_server,
+                    "detect_moomoo_sdks",
+                    return_value={"moomoo": True, "futu": False},
+                ),
+                patch.object(web_server, "check_opend_tcp"),
+                patch.object(web_server, "fetch_moomoo_watchlist") as fetch,
+            ):
+                result = asyncio.run(
+                    web_server._run_scheduled_watchlist_sync_once(force=True)
+                )
+        finally:
+            web_server._WATCHLIST_SYNC_EXEC_LOCK.release()
+        self.assertEqual(result["status"], "busy")
+        fetch.assert_not_called()
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "idle")
+        self.assertEqual(state["last_trigger"], "")
+        self.assertIsNone(state["last_attempt_utc"])
+
+    def test_scheduled_once_error_is_captured_not_raised(self):
+        with (
+            patch.object(
+                web_server,
+                "detect_moomoo_sdks",
+                return_value={"moomoo": True, "futu": False},
+            ),
+            patch.object(web_server, "check_opend_tcp"),
+            patch.object(
+                web_server,
+                "fetch_moomoo_watchlist",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            result = asyncio.run(
+                web_server._run_scheduled_watchlist_sync_once(force=True)
+            )
+        self.assertEqual(result["status"], "error")
+        self.assertIn("boom", result["error"])
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "error")
+        self.assertIn("boom", state["last_error"])
+        self.assertEqual(state["last_trigger"], "scheduled")
+        self.assertTrue(state["last_attempt_utc"])
+
+    def test_watchlist_get_includes_scheduler(self):
+        payload = self.client.get("/api/watchlist").json()
+        self.assertIn("scheduler", payload)
+        scheduler = payload["scheduler"]
+        for key in (
+            "enabled",
+            "interval_minutes",
+            "running",
+            "last_run_utc",
+            "last_attempt_utc",
+            "last_status",
+            "last_error",
+            "last_trigger",
+            "next_run_utc",
+        ):
+            self.assertIn(key, scheduler)
+        self.assertTrue(scheduler["enabled"])
+        self.assertEqual(scheduler["interval_minutes"], 15)
+        self.assertIsNotNone(scheduler["next_run_utc"])
+
+    def test_scheduler_get_and_post_validation_and_persist(self):
+        response = self.client.get("/api/watchlist/scheduler")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("next_run_utc", response.json())
+
+        self.assertEqual(
+            self.client.post(
+                "/api/watchlist/scheduler",
+                json={"enabled": True, "interval_minutes": 0},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/watchlist/scheduler",
+                json={"enabled": True, "interval_minutes": 1441},
+            ).status_code,
+            400,
+        )
+
+        response = self.client.post(
+            "/api/watchlist/scheduler",
+            json={"enabled": False, "interval_minutes": 30},
+        )
+        self.assertEqual(response.status_code, 200)
+        scheduler = response.json()
+        self.assertFalse(scheduler["enabled"])
+        self.assertEqual(scheduler["interval_minutes"], 30)
+        self.assertIsNone(scheduler["next_run_utc"])
+        env_text = self.env_path.read_text(encoding="utf-8")
+        self.assertIn("MOOMOO_WATCHLIST_AUTO_SYNC=false", env_text)
+        self.assertIn("MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES=30", env_text)
+
+        response = self.client.post(
+            "/api/watchlist/scheduler",
+            json={"enabled": True, "interval_minutes": 60},
+        )
+        scheduler = response.json()
+        self.assertTrue(scheduler["enabled"])
+        self.assertEqual(scheduler["interval_minutes"], 60)
+        self.assertIsNotNone(scheduler["next_run_utc"])
+
+    def test_moomoo_config_does_not_overwrite_omitted_auto_sync_fields(self):
+        response = self.client.post(
+            "/api/moomoo/config",
+            json={"auto_sync_enabled": False, "auto_sync_interval_minutes": 30},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(web_server._WATCHLIST_SCHEDULER_STATE["enabled"])
+        self.assertEqual(
+            web_server._WATCHLIST_SCHEDULER_STATE["interval_minutes"], 30
+        )
+
+        response = self.client.post(
+            "/api/moomoo/config", json={"host": "127.0.0.1", "port": 11111}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(web_server._WATCHLIST_SCHEDULER_STATE["enabled"])
+        self.assertEqual(
+            web_server._WATCHLIST_SCHEDULER_STATE["interval_minutes"], 30
+        )
+        env_text = self.env_path.read_text(encoding="utf-8")
+        self.assertIn("MOOMOO_WATCHLIST_AUTO_SYNC=false", env_text)
+        self.assertIn("MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES=30", env_text)
+
+        self.assertEqual(
+            self.client.post(
+                "/api/moomoo/config",
+                json={"auto_sync_interval_minutes": 1441},
+            ).status_code,
+            400,
+        )
+
+        response = self.client.post(
+            "/api/moomoo/config",
+            json={"auto_sync_enabled": True, "auto_sync_interval_minutes": 60},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(web_server._WATCHLIST_SCHEDULER_STATE["enabled"])
+        self.assertEqual(
+            web_server._WATCHLIST_SCHEDULER_STATE["interval_minutes"], 60
+        )
+        env_text = self.env_path.read_text(encoding="utf-8")
+        self.assertIn("MOOMOO_WATCHLIST_AUTO_SYNC=true", env_text)
+        self.assertIn("MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES=60", env_text)
+
+    def test_manual_sync_returns_409_when_lock_busy(self):
+        web_server._WATCHLIST_SYNC_EXEC_LOCK.acquire()
+        try:
+            response = self.client.post("/api/watchlist/sync", json={})
+        finally:
+            web_server._WATCHLIST_SYNC_EXEC_LOCK.release()
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json()["detail"], "自选股正在同步中，请稍候完成再试。"
+        )
+
+    def test_manual_sync_resets_scheduler_timer(self):
+        fetched = self._fetched()
+        saved = {"last_sync": {"added": ["NVDA"], "removed": []}}
+        snapshot = {"all_symbols": ["NVDA"], "counts": {"groups": 1, "symbols": 1}}
+        with (
+            patch.object(
+                web_server, "fetch_moomoo_watchlist", return_value=fetched
+            ),
+            patch.object(
+                web_server, "save_synced_watchlist", return_value=saved
+            ),
+            patch.object(
+                web_server, "get_watchlist_snapshot", return_value=snapshot
+            ),
+        ):
+            response = self.client.post("/api/watchlist/sync", json={})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("scheduler", response.json()["snapshot"])
+        state = web_server._WATCHLIST_SCHEDULER_STATE
+        self.assertEqual(state["last_status"], "ok")
+        self.assertEqual(state["last_trigger"], "manual")
+        self.assertTrue(state["last_run_utc"])
+        self.assertTrue(state["last_attempt_utc"])
+
+    def test_web_ui_has_scheduler_controls_and_scripts(self):
+        ui_dir = Path(__file__).resolve().parent.parent / "tvdot" / "web_ui"
+        html = (ui_dir / "index.html").read_text(encoding="utf-8")
+        for token in (
+            'id="wl-sched-enabled"',
+            'id="wl-sched-interval"',
+            'id="wl-sched-status"',
+            'aria-label="自选股定时同步间隔"',
+            "定时同步",
+        ):
+            self.assertIn(token, html)
+
+        app_js = (ui_dir / "app.js").read_text(encoding="utf-8")
+        for token in (
+            "renderWatchlistScheduler",
+            "updateWatchlistScheduler",
+            "setInterval(loadWatchlist, 60000)",
+            "409",
+            'id="wl-sched-enabled"'.replace('id="', "getElementById(\""),
+        ):
+            self.assertIn(token, app_js)
+
+        css = (ui_dir / "styles.css").read_text(encoding="utf-8")
+        self.assertIn(".wl-sched-status", css)

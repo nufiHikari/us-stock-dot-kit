@@ -22,6 +22,24 @@ _MODEL_CACHE_TTL_SEC = 300.0
 _MODEL_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 _EMBEDDED_EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max)$")
+_CODEX_BIN_CANDIDATES = (
+    "~/.local/bin/codex",
+    "~/.npm-global/bin/codex",
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+    "/usr/bin/codex",
+)
+_CODEX_DESKTOP_CANDIDATES = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    "/usr/lib/chatgpt/resources/codex",
+    "/opt/ChatGPT/resources/codex",
+    "/opt/chatgpt/resources/codex",
+)
+_CODEX_EDITOR_CANDIDATES = (
+    "~/.local/share/zed/external_agents/registry/npx/codex-acp/node_modules/.bin/codex",
+    "~/Library/Application Support/Zed/external_agents/registry/npx/codex-acp/node_modules/.bin/codex",
+    "~/.codex/plugins/.plugin-appserver/codex",
+)
 
 
 def antigravity_model_has_embedded_effort(model: str) -> bool:
@@ -54,18 +72,23 @@ def detect_agent_binary(provider: str, custom_path: str = "") -> str:
 
     candidates = ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"]
     if provider == "codex":
+        env_path = os.environ.get("CODEX_CLI_PATH", "").strip()
+        if env_path and (path := _executable_path(env_path)):
+            return path
+
         for candidate in (
-            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            *_CODEX_BIN_CANDIDATES,
+            *_CODEX_DESKTOP_CANDIDATES,
             f"~/.npm-global/{_CODEX_ACP_BIN}",
         ):
             if path := _executable_path(candidate):
                 return path
+
         cellar = Path("/opt/homebrew/Cellar/codex-acp")
         versions = sorted(cellar.glob("*"), key=lambda entry: _version_key(entry.name), reverse=True)
         candidates = [
             *(str(version / "libexec" / _CODEX_ACP_BIN) for version in versions),
-            "/opt/homebrew/bin/codex",
-            "/usr/local/bin/codex",
+            *_CODEX_EDITOR_CANDIDATES,
         ]
     for candidate in candidates:
         if path := _executable_path(candidate):

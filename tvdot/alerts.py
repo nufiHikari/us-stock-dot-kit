@@ -163,7 +163,7 @@ def _evaluate_rule(rule: dict[str, Any]) -> tuple[bool, str, dict[str, Any], Any
         period = "180d"
     else:
         period = "1y"
-    df = fetch_ohlcv(sym, period=period, interval=interval)
+    df = fetch_ohlcv(sym, period=period, interval=interval, usage="alert")
     if df.empty or len(df) < 5:
         return False, "No data", {}, df
 

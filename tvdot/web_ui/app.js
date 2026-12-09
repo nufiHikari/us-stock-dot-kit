@@ -45,6 +45,22 @@
     localModelsLoading: false,
     watchlist: null,
     moomooConfig: null,
+    dataSourceConfig: null,
+    klineEventSource: null,
+    klineStreamConnected: false,
+    lastBarTime: null,
+    streamResyncTimer: null,
+    userHoveringChart: false,
+    opendStatus: null,
+    opendPollTimer: null,
+    opendPollDeadline: 0,
+    opendPollBusy: false,
+    moomooSaveTimer: null,
+    moomooGroups: [],
+    moomooGroupsDefault: true,
+    wlLogExpanded: false,
+    wlSyncPollTimer: null,
+    wlSyncWaitingForBusy: false,
   };
 
   const els = {
@@ -58,6 +74,7 @@
     overlayToggles: document.getElementById("overlay-toggles"),
     subplotToggles: document.getElementById("subplot-toggles"),
     liveTickPrice: document.getElementById("live-tick-price"),
+    liveTickPill: document.getElementById("live-tick-pill"),
     bellBtn: document.getElementById("bell-btn"),
     bellBadge: document.getElementById("bell-badge"),
     datasourceBtn: document.getElementById("datasource-btn"),
@@ -163,11 +180,22 @@
     dsFeedback: document.getElementById("ds-feedback"),
     dsTestBtn: document.getElementById("ds-test-btn"),
     dsClearBtn: document.getElementById("ds-clear-btn"),
+    dsMoomooEnabled: document.getElementById("ds-moomoo-enabled"),
+    dsMoomooStream: document.getElementById("ds-moomoo-stream"),
+    dsMoomooAutype: document.getElementById("ds-moomoo-autype"),
+    dsMoomooSession: document.getElementById("ds-moomoo-session"),
+    dsMoomooMaxSubs: document.getElementById("ds-moomoo-max-subs"),
+    dsMoomooStatusBox: document.getElementById("ds-moomoo-status-box"),
+    dsMoomooTestBtn: document.getElementById("ds-moomoo-test-btn"),
+    dsOpenOpendBtn: document.getElementById("ds-open-opend-btn"),
     watchlistCountBadge: document.getElementById("watchlist-count-badge"),
     wlGroupSelect: document.getElementById("wl-group-select"),
     wlSyncBtn: document.getElementById("wl-sync-btn"),
     wlSettingsBtn: document.getElementById("wl-settings-btn"),
     wlStatus: document.getElementById("wl-status"),
+    wlSchedEnabled: document.getElementById("wl-sched-enabled"),
+    wlSchedInterval: document.getElementById("wl-sched-interval"),
+    wlSchedStatus: document.getElementById("wl-sched-status"),
     wlSyncSummary: document.getElementById("wl-sync-summary"),
     wlTableWrap: document.getElementById("wl-table-wrap"),
     wlImportGroup: document.getElementById("wl-import-group"),
@@ -187,6 +215,26 @@
     mmsTestBtn: document.getElementById("mms-test-btn"),
     mmsSaveBtn: document.getElementById("mms-save-btn"),
     mmsSaveSyncBtn: document.getElementById("mms-save-sync-btn"),
+    mmsLampSdk: document.getElementById("mms-lamp-sdk"),
+    mmsLampBinary: document.getElementById("mms-lamp-binary"),
+    mmsLampGateway: document.getElementById("mms-lamp-gateway"),
+    mmsBinarySelect: document.getElementById("mms-binary-select"),
+    mmsBinaryPath: document.getElementById("mms-binary-path"),
+    mmsInstallSdkBtn: document.getElementById("mms-install-sdk-btn"),
+    mmsStartBtn: document.getElementById("mms-start-btn"),
+    mmsStopBtn: document.getElementById("mms-stop-btn"),
+    mmsStartHint: document.getElementById("mms-start-hint"),
+    mmsGatewayStatus: document.getElementById("mms-gateway-status"),
+    mmsGroupStatus: document.getElementById("mms-group-status"),
+    mmsGroupsWrap: document.getElementById("mms-groups-wrap"),
+    mmsOpndMode: document.getElementById("mms-opend-mode"),
+    mmsOpndPath: document.getElementById("mms-opend-path"),
+    mmsLog: document.getElementById("mms-log"),
+    mmsLogRefreshBtn: document.getElementById("mms-log-refresh-btn"),
+    mmsRefreshStatusBtn: document.getElementById("mms-refresh-status-btn"),
+    mmsIncludeSystemGroups: document.getElementById("mms-include-system-groups"),
+    mmsSelectCustomBtn: document.getElementById("mms-select-custom-btn"),
+    mmsClearGroupsBtn: document.getElementById("mms-clear-groups-btn"),
   };
 
   const CHAT_WELCOME_HTML = els.chatMessages
@@ -945,6 +993,7 @@
 
   async function refreshAll() {
     const sym = state.symbol;
+    closeKlineStream();
     els.symbolInput.value = sym;
     els.quickTickerSelect.value = [...els.quickTickerSelect.options].some((o) => o.value === sym) ? sym : "NVDA";
     els.btSymbol.value = sym;
@@ -973,6 +1022,7 @@
       }
       const chartData = await chartRes.json();
       state.chartPayload = chartData;
+      applyDataSourceBadge(chartData);
 
       const sum = chartData.summary || {};
       const sc = Number(sum.score || 0);
@@ -984,6 +1034,14 @@
       renderCharts();
       renderDecisionTrack(chartData.events || []);
       renderMatrixTable(chartData.matrix);
+      if (
+        chartData.source_used === "moomoo" &&
+        chartData.realtime_capable &&
+        state.dataSourceConfig?.moomoo_kline_stream !== false
+      ) {
+        state.lastBarTime = null;
+        connectKlineStream(sym, state.interval, state.prepost);
+      }
 
       if (briefRes.ok) {
         const briefData = await briefRes.json();
@@ -1011,7 +1069,8 @@
       const res = await fetch(`/api/screen?${params.toString()}`);
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-      els.scrStatus.textContent = `扫描 ${data.scanned} 只标的，命中 ${data.matched} 只（点击行切换主图）。`;
+      const note = data.note ? ` ${data.note}` : "";
+      els.scrStatus.textContent = `扫描 ${data.scanned} 只标的，命中 ${data.matched} 只（点击行切换主图）。${note}`;
       const rows = data.results || [];
       if (!rows.length) {
         els.scrTableWrap.innerHTML = '<div class="empty-hint">无匹配标的。</div>';
@@ -1167,41 +1226,146 @@
     }
   }
 
+  function groupTypeOf(snapshot, name) {
+    return String(snapshot?.groups?.[name]?.group_type || "");
+  }
+
+  function isCustomGroupType(type) {
+    const low = String(type || "").toLowerCase();
+    return low.includes("custom") || low.includes("manual") || low === "1";
+  }
+
+  function sortedGroupNames(snapshot) {
+    const names = Array.isArray(snapshot?.group_names) ? [...snapshot.group_names] : [];
+    return names.sort((a, b) => {
+      const ac = isCustomGroupType(groupTypeOf(snapshot, a)) ? 0 : 1;
+      const bc = isCustomGroupType(groupTypeOf(snapshot, b)) ? 0 : 1;
+      return ac - bc;
+    });
+  }
+
+  function groupOptionLabel(name, count) {
+    return count == null ? name : `${name} (${count})`;
+  }
+
+  async function copyWatchlistCodes(text, button) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error("clipboard unavailable");
+      }
+    } catch (_) {
+      const helper = document.createElement("textarea");
+      helper.value = text;
+      helper.style.position = "fixed";
+      helper.style.opacity = "0";
+      document.body.appendChild(helper);
+      helper.select();
+      try {
+        document.execCommand("copy");
+      } catch (_) {}
+      helper.remove();
+    }
+    const original = button.textContent;
+    button.textContent = "已复制";
+    setTimeout(() => {
+      button.textContent = original;
+    }, 1200);
+  }
+
   function renderScreenerUniverseOptions(snapshot) {
     const select = els.scrUniverse;
     if (!select) return;
     const current = select.value;
-    const options = [...SCREENER_UNIVERSES, ["watchlist", "我的自选股 (全部)"]];
-    for (const name of snapshot?.group_names || []) {
-      options.push([`watchlist:${name}`, `自选 · ${name}`]);
-    }
-    select.innerHTML = options
+    const names = sortedGroupNames(snapshot);
+    const custom = names.filter((name) => isCustomGroupType(groupTypeOf(snapshot, name)));
+    const system = names.filter(
+      (name) =>
+        !isCustomGroupType(groupTypeOf(snapshot, name)) &&
+        (snapshot?.groups?.[name]?.items?.length || 0) > 0
+    );
+    let html = [...SCREENER_UNIVERSES, ["watchlist", "我的自选股 (全部)"]]
       .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
       .join("");
+    if (custom.length) {
+      html += `<optgroup label="自定义分组">${custom
+        .map(
+          (name) =>
+            `<option value="${escapeHtml(`watchlist:${name}`)}">${escapeHtml(
+              `自选 · ${name}`
+            )}</option>`
+        )
+        .join("")}</optgroup>`;
+    }
+    if (system.length) {
+      html += `<optgroup label="系统分组">${system
+        .map(
+          (name) =>
+            `<option value="${escapeHtml(`watchlist:${name}`)}">${escapeHtml(
+              `系统 · ${name}`
+            )}</option>`
+        )
+        .join("")}</optgroup>`;
+    }
+    select.innerHTML = html;
     if ([...select.options].some((option) => option.value === current)) select.value = current;
   }
 
   function renderWatchlistGroupSelect(snapshot) {
     const select = els.wlGroupSelect;
     if (!select) return;
-    const groups = Array.isArray(snapshot?.group_names) ? snapshot.group_names : [];
+    const names = sortedGroupNames(snapshot);
     const active = snapshot?.active_group || "ALL";
-    select.innerHTML = [
-      '<option value="ALL">全部自选股</option>',
-      ...groups.map((name) => {
-        const count = snapshot?.groups?.[name]?.items?.length || 0;
-        return `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`;
-      }),
-    ].join("");
-    select.value = groups.includes(active) ? active : "ALL";
+    const custom = names.filter((name) => isCustomGroupType(groupTypeOf(snapshot, name)));
+    const system = names.filter(
+      (name) =>
+        !isCustomGroupType(groupTypeOf(snapshot, name)) &&
+        (snapshot?.groups?.[name]?.items?.length || 0) > 0
+    );
+    let html = '<option value="ALL">全部自选股 (ALL)</option>';
+    if (custom.length) {
+      html += `<optgroup label="自定义分组">${custom
+        .map((name) => {
+          const count = snapshot?.groups?.[name]?.items?.length || 0;
+          return `<option value="${escapeHtml(name)}">${escapeHtml(
+            groupOptionLabel(name, count)
+          )}</option>`;
+        })
+        .join("")}</optgroup>`;
+    }
+    if (system.length) {
+      html += `<optgroup label="系统分组">${system
+        .map((name) => {
+          const count = snapshot?.groups?.[name]?.items?.length || 0;
+          return `<option value="${escapeHtml(name)}">${escapeHtml(
+            groupOptionLabel(name, count)
+          )}</option>`;
+        })
+        .join("")}</optgroup>`;
+    }
+    select.innerHTML = html;
+    select.value = custom.includes(active) || system.includes(active) ? active : "ALL";
+  }
+
+  function renderSymbolTags(symbols, extraClass = "") {
+    if (!symbols.length) return '<span class="wl-empty">无</span>';
+    return `<div class="wl-symbol-tags">${symbols
+      .map(
+        (symbol) =>
+          `<code class="wl-symbol-tag ${extraClass}">${escapeHtml(symbol)}</code>`
+      )
+      .join("")}</div>`;
   }
 
   function renderWatchlistSummary(snapshot) {
     if (!els.wlSyncSummary) return;
     const last = snapshot?.last_sync;
     if (!last || !last.synced_at_utc) {
+      state.wlLogExpanded = false;
       els.wlSyncSummary.innerHTML =
-        '<span class="wl-hint">尚未同步 Moomoo 自选股。可点击「↻ 同步 Moomoo」，或在右侧手动导入代码 / CSV。</span>';
+        '<div class="wl-summary-bar"><span class="wl-hint">尚未同步 Moomoo 自选股。可点击「↻ 同步 Moomoo」，或在右侧手动导入代码 / CSV。</span></div>';
       return;
     }
     const added = Array.isArray(last.added) ? last.added : [];
@@ -1210,21 +1374,85 @@
     const warnings = Array.isArray(last.warnings) ? last.warnings : [];
     const skippedTotal =
       Number(skipped.non_us || 0) + Number(skipped.non_equity || 0) + Number(skipped.invalid || 0);
-    const badges = [
-      `<span class="wl-source">${escapeHtml(last.source || "moomoo")} · ${escapeHtml(last.host || "-")}:${escapeHtml(last.port ?? "-")}</span>`,
+    const groupNames = sortedGroupNames(snapshot);
+    const customCount = groupNames.filter((name) =>
+      isCustomGroupType(groupTypeOf(snapshot, name))
+    ).length;
+    const symbolCount = Array.isArray(snapshot?.all_symbols) ? snapshot.all_symbols.length : 0;
+    const expanded = Boolean(state.wlLogExpanded);
+    const toggleLabel = expanded ? "▴ 收起同步日志" : "▾ 展开同步日志";
+    const bar = [
+      `<span class="wl-source">${escapeHtml(last.source || "moomoo")} · ${escapeHtml(
+        last.host || "-"
+      )}:${escapeHtml(last.port ?? "-")}</span>`,
       `<span class="wl-time">${escapeHtml(last.synced_at_utc || "")}</span>`,
-      `<span class="wl-badge added">+${added.length} 新增</span>`,
-      `<span class="wl-badge removed">-${removed.length} 移除</span>`,
-      `<span class="wl-badge skipped">跳过 ${skippedTotal}</span>`,
+      `<button type="button" class="wl-badge added" data-wl-log-toggle="1">+${added.length} 新增</button>`,
+      `<button type="button" class="wl-badge removed" data-wl-log-toggle="1">-${removed.length} 移除</button>`,
+      `<button type="button" class="wl-badge skipped" data-wl-log-toggle="1">跳过 ${skippedTotal}</button>`,
     ];
     if (warnings.length) {
-      badges.push(
-        `<span class="wl-badge warn" title="${escapeHtml(warnings.join("\n"))}">⚠ ${warnings.length} 条警告</span>`
+      bar.push(
+        `<button type="button" class="wl-badge warn" data-wl-log-toggle="1">⚠ ${warnings.length} 条警告</button>`
       );
     }
-    if (added.length) badges.push(`<span class="wl-symbols pos">${escapeHtml(added.join(", "))}</span>`);
-    if (removed.length) badges.push(`<span class="wl-symbols neg">${escapeHtml(removed.join(", "))}</span>`);
-    els.wlSyncSummary.innerHTML = badges.join("");
+    bar.push(
+      `<button type="button" class="wl-log-toggle" data-wl-log-toggle="1">${toggleLabel}</button>`
+    );
+
+    const groupNameTags = groupNames.length
+      ? `<div class="wl-group-name-list">${groupNames
+          .map(
+            (name) =>
+              `<span class="wl-group-name-tag ${
+                isCustomGroupType(groupTypeOf(snapshot, name)) ? "custom" : "system"
+              }">${escapeHtml(name)}</span>`
+          )
+          .join("")}</div>`
+      : '<span class="wl-empty">无分组</span>';
+
+    const details = `
+      <div class="wl-sync-details ${expanded ? "" : "hidden"}">
+        <section class="wl-log-section">
+          <h5>本次同步分组汇总</h5>
+          <div class="wl-log-meta">自定义分组 ${customCount} 个 · 总标的 ${symbolCount} 只</div>
+          ${groupNameTags}
+        </section>
+        <section class="wl-log-section">
+          <h5>新增标的 <span class="pos">+${added.length}</span></h5>
+          ${renderSymbolTags(added, "added")}
+          <button type="button" class="wl-copy-btn btn btn-ghost btn-sm" data-copy="${escapeHtml(
+            added.join(",")
+          )}" ${added.length ? "" : "disabled"}>复制代码</button>
+        </section>
+        ${
+          removed.length
+            ? `<section class="wl-log-section">
+                <h5>移除标的 <span class="neg">-${removed.length}</span></h5>
+                ${renderSymbolTags(removed, "removed")}
+              </section>`
+            : ""
+        }
+        <section class="wl-log-section">
+          <h5>跳过明细</h5>
+          <div class="wl-skip-grid">
+            <span>非美股 <strong>${Number(skipped.non_us || 0)}</strong></span>
+            <span>非正股 / 衍生品 <strong>${Number(skipped.non_equity || 0)}</strong></span>
+            <span>无效或指数 <strong>${Number(skipped.invalid || 0)}</strong></span>
+          </div>
+        </section>
+        <section class="wl-log-section">
+          <h5>警告明细 <span class="${warnings.length ? "warn-text" : ""}">${warnings.length}</span></h5>
+          ${
+            warnings.length
+              ? `<ul class="wl-warning-list">${warnings
+                  .map((warning) => `<li>${escapeHtml(warning)}</li>`)
+                  .join("")}</ul>`
+              : '<span class="wl-empty">无警告</span>'
+          }
+        </section>
+      </div>`;
+
+    els.wlSyncSummary.innerHTML = `<div class="wl-summary-bar">${bar.join("")}</div>${details}`;
   }
 
   function renderWatchlistTable(snapshot) {
@@ -1232,14 +1460,23 @@
     const selected = els.wlGroupSelect?.value || "ALL";
     const groups = snapshot?.groups || {};
     const names =
-      selected === "ALL" ? Object.keys(groups) : Object.keys(groups).filter((name) => name === selected);
-    const rows = [];
+      selected === "ALL"
+        ? sortedGroupNames(snapshot)
+        : sortedGroupNames(snapshot).filter((name) => name === selected);
+    const rowMap = new Map();
     for (const name of names) {
       const items = Array.isArray(groups[name]?.items) ? groups[name].items : [];
       for (const item of items) {
-        rows.push({ ...item, group_name: name });
+        const symbol = String(item.symbol || "").toUpperCase();
+        if (!symbol) continue;
+        if (!rowMap.has(symbol)) {
+          rowMap.set(symbol, { ...item, group_names: [] });
+        }
+        const row = rowMap.get(symbol);
+        if (!row.group_names.includes(name)) row.group_names.push(name);
       }
     }
+    const rows = [...rowMap.values()];
     if (!rows.length) {
       const hint = snapshot?.all_symbols?.length
         ? "该分组暂无标的。"
@@ -1251,16 +1488,108 @@
       <table>
         <thead><tr><th>代码</th><th>名称</th><th>分组</th><th>市场 / 类型</th></tr></thead>
         <tbody>${rows
-          .map(
-            (item) => `<tr class="clickable-row" data-symbol="${escapeHtml(item.symbol)}">
+          .map((item) => {
+            const groupTags = item.group_names
+              .map(
+                (name) =>
+                  `<button type="button" class="wl-group-tag ${
+                    isCustomGroupType(groupTypeOf(snapshot, name)) ? "custom" : "system"
+                  }" data-group-name="${escapeHtml(name)}" title="切换到 ${escapeHtml(
+                    name
+                  )} 分组">${escapeHtml(name)}</button>`
+              )
+              .join("");
+            return `<tr class="clickable-row" data-symbol="${escapeHtml(item.symbol)}">
               <td><strong>${escapeHtml(item.symbol)}</strong></td>
               <td>${escapeHtml(item.name || "-")}</td>
-              <td>${escapeHtml(item.group_name)}</td>
+              <td class="wl-group-cell">${groupTags}</td>
               <td>${escapeHtml(item.market || "-")} / ${escapeHtml(item.stock_type || "-")}</td>
-            </tr>`
-          )
+            </tr>`;
+          })
           .join("")}</tbody>
       </table>`;
+  }
+
+  function formatSchedulerTime(iso) {
+    if (!iso) return "";
+    const value = new Date(iso);
+    if (Number.isNaN(value.getTime())) return String(iso);
+    return value.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function renderWatchlistScheduler(sched) {
+    if (!sched) {
+      if (els.wlSchedStatus) {
+        els.wlSchedStatus.className = "tool-status-inline wl-sched-status";
+        els.wlSchedStatus.textContent = "定时同步状态未知";
+      }
+      return;
+    }
+    const enabled = Boolean(sched.enabled);
+    const interval = Number(sched.interval_minutes) || 15;
+    if (els.wlSchedEnabled) els.wlSchedEnabled.checked = enabled;
+    if (els.wlSchedInterval) {
+      const hasOption = [...els.wlSchedInterval.options].some(
+        (option) => Number(option.value) === interval
+      );
+      if (hasOption) els.wlSchedInterval.value = String(interval);
+    }
+    if (!els.wlSchedStatus) return;
+    let text = "";
+    let tone = "";
+    if (!enabled) {
+      text = "定时同步已关闭";
+    } else {
+      text = `自动同步每 ${interval} 分钟`;
+      if (sched.next_run_utc) {
+        text += ` · 下次 ${formatSchedulerTime(sched.next_run_utc)}`;
+      }
+      if (sched.last_status === "skipped") {
+        tone = "skipped";
+        text += ` · 已跳过${sched.last_error ? `：${sched.last_error}` : ""}`;
+      } else if (sched.last_status === "error") {
+        tone = "error";
+        text += ` · 异常${sched.last_error ? `：${sched.last_error}` : ""}`;
+      } else if (sched.last_status === "ok") {
+        tone = "ok";
+        if (sched.last_run_utc) {
+          text += ` · 最近 ${formatSchedulerTime(sched.last_run_utc)}`;
+        }
+      }
+    }
+    els.wlSchedStatus.className = `tool-status-inline wl-sched-status${tone ? ` ${tone}` : ""}`;
+    els.wlSchedStatus.textContent = text;
+  }
+
+  async function updateWatchlistScheduler() {
+    const enabled = Boolean(els.wlSchedEnabled?.checked);
+    const interval = Number(els.wlSchedInterval?.value || 15);
+    try {
+      const res = await fetch("/api/watchlist/scheduler", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled, interval_minutes: interval }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderWatchlistScheduler(data);
+    } catch (err) {
+      const sched = state.watchlist?.scheduler;
+      if (sched) {
+        if (els.wlSchedEnabled) els.wlSchedEnabled.checked = Boolean(sched.enabled);
+        if (els.wlSchedInterval) {
+          const intervalValue = Number(sched.interval_minutes) || 15;
+          const hasOption = [...els.wlSchedInterval.options].some(
+            (option) => Number(option.value) === intervalValue
+          );
+          if (hasOption) els.wlSchedInterval.value = String(intervalValue);
+        }
+      }
+      if (els.wlSchedStatus) {
+        els.wlSchedStatus.className = "tool-status-inline wl-sched-status error";
+        els.wlSchedStatus.textContent = `更新定时同步失败: ${err.message}`;
+      }
+    }
   }
 
   function renderWatchlist(snapshot) {
@@ -1272,6 +1601,7 @@
     renderWatchlistTable(snapshot);
     renderQuickTickerWatchlist(snapshot);
     renderScreenerUniverseOptions(snapshot);
+    renderWatchlistScheduler(snapshot?.scheduler);
   }
 
   async function loadWatchlist() {
@@ -1282,10 +1612,56 @@
     } catch (_) {}
   }
 
+  function clearWlSyncPolling() {
+    if (state.wlSyncPollTimer) {
+      clearInterval(state.wlSyncPollTimer);
+      state.wlSyncPollTimer = null;
+    }
+  }
+
+  function formatWlSyncProgress(progress) {
+    if (!progress) return "";
+    if (Number(progress.wait_seconds || 0) > 0) {
+      const group = progress.current_group ? ` (${progress.current_group})` : "";
+      return `同步分组 ${progress.current || 0}/${progress.total || 0}${group} · 限频冷却等待 ${
+        progress.wait_seconds
+      }s...`;
+    }
+    return progress.message || "正在同步自选股...";
+  }
+
+  async function pollWlSyncProgress() {
+    try {
+      const res = await fetch("/api/watchlist/sync/progress");
+      if (!res.ok) return;
+      const progress = await res.json();
+      if (state.wlSyncWaitingForBusy && progress.running === false) {
+        state.wlSyncWaitingForBusy = false;
+        clearWlSyncPolling();
+        await loadWatchlist();
+        return;
+      }
+      const text = formatWlSyncProgress(progress);
+      if (text) {
+        if (els.wlStatus) els.wlStatus.textContent = text;
+        setMoomooFeedback(text);
+      }
+    } catch (_) {}
+  }
+
+  function startWlSyncPolling() {
+    clearWlSyncPolling();
+    state.wlSyncPollTimer = setInterval(pollWlSyncProgress, 1000);
+    pollWlSyncProgress();
+  }
+
   async function syncWatchlist() {
     if (!els.wlSyncBtn) return;
     els.wlSyncBtn.disabled = true;
+    state.wlSyncWaitingForBusy = false;
     if (els.wlStatus) els.wlStatus.textContent = "正在连接 Moomoo OpenD 拉取自选股...";
+    startWlSyncPolling();
+    let keepPolling = false;
     try {
       const res = await fetch("/api/watchlist/sync", {
         method: "POST",
@@ -1293,14 +1669,30 @@
         body: JSON.stringify({ replace: true }),
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        const message = data.detail || "自选股正在同步中，请稍候完成再试。";
+        keepPolling = true;
+        state.wlSyncWaitingForBusy = true;
+        if (els.wlStatus) els.wlStatus.textContent = message;
+        setMoomooFeedback(message, true);
+        setTimeout(clearWlSyncPolling, 120000);
+        return;
+      }
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      state.wlLogExpanded = false;
       renderWatchlist(data.snapshot);
       const added = data.sync?.added?.length || 0;
       const removed = data.sync?.removed?.length || 0;
       if (els.wlStatus) els.wlStatus.textContent = `同步完成 · 新增 ${added} / 移除 ${removed}`;
+      setMoomooFeedback(`同步完成 · 新增 ${added} / 移除 ${removed}`);
     } catch (err) {
       if (els.wlStatus) els.wlStatus.textContent = `同步失败: ${err.message}`;
+      setMoomooFeedback(`同步失败: ${err.message}`, true);
     } finally {
+      if (!keepPolling) {
+        clearWlSyncPolling();
+        state.wlSyncWaitingForBusy = false;
+      }
       els.wlSyncBtn.disabled = false;
     }
   }
@@ -1356,7 +1748,106 @@
     }
   }
 
-  // Moomoo OpenD settings
+  // Moomoo OpenD wizard
+  function setOpendLamp(element, stateName) {
+    if (element) element.className = `opend-lamp ${stateName}`;
+  }
+
+  function setMoomooFeedback(message, isError = false) {
+    if (!els.mmsFeedback) return;
+    els.mmsFeedback.textContent = message || "";
+    els.mmsFeedback.classList.toggle("error", Boolean(isError));
+  }
+
+  function renderSdkStatus(installed, errorMessage = "") {
+    if (!els.mmsSdkStatus) return;
+    const names = Object.keys(installed || {}).filter((name) => installed[name]);
+    if (errorMessage) {
+      setOpendLamp(els.mmsLampSdk, "error");
+      els.mmsSdkStatus.textContent = `检测失败: ${errorMessage}`;
+      els.mmsSdkStatus.classList.add("error");
+      els.mmsInstallSdkBtn?.classList.remove("hidden");
+      return;
+    }
+    els.mmsSdkStatus.classList.remove("error");
+    if (names.length) {
+      setOpendLamp(els.mmsLampSdk, "ok");
+      els.mmsSdkStatus.textContent = `已安装 ${names.join(" / ")}`;
+      els.mmsInstallSdkBtn?.classList.add("hidden");
+    } else {
+      setOpendLamp(els.mmsLampSdk, "bad");
+      els.mmsSdkStatus.textContent = "未安装 moomoo-api（点击右侧一键安装）";
+      els.mmsInstallSdkBtn?.classList.remove("hidden");
+    }
+  }
+
+  function updateSelectedBinaryPath() {
+    const option = els.mmsBinarySelect?.selectedOptions?.[0];
+    const value = option?.value || "";
+    if (els.mmsBinaryPath) els.mmsBinaryPath.textContent = value || "未选择 OpenD 可执行文件";
+    if (value && els.mmsOpndPath && !els.mmsOpndPath.value.trim()) {
+      els.mmsOpndPath.value = value;
+    }
+  }
+
+  function renderOpendBinaries(binaries, preferredPath = "") {
+    const list = Array.isArray(binaries) ? binaries : [];
+    if (!list.length) {
+      setOpendLamp(els.mmsLampBinary, "bad");
+      if (els.mmsBinarySelect) {
+        els.mmsBinarySelect.innerHTML = '<option value="">未找到 OpenD 可执行文件</option>';
+      }
+      if (els.mmsBinaryPath) {
+        els.mmsBinaryPath.textContent = "未找到 OpenD。可在高级设置填写路径，或先下载 Moomoo OpenD。";
+      }
+      return;
+    }
+    setOpendLamp(els.mmsLampBinary, "ok");
+    const current = preferredPath || els.mmsBinarySelect?.value || "";
+    els.mmsBinarySelect.innerHTML = list
+      .map((item) => {
+        const modeLabel = String(item.mode || "").toUpperCase() || "OPEND";
+        return `<option value="${escapeHtml(item.path)}" data-mode="${escapeHtml(item.mode)}">${escapeHtml(
+          modeLabel
+        )} · ${escapeHtml(item.name)}</option>`;
+      })
+      .join("");
+    const hasCurrent = [...els.mmsBinarySelect.options].some((option) => option.value === current);
+    els.mmsBinarySelect.value = hasCurrent ? current : list[0].path;
+    updateSelectedBinaryPath();
+  }
+
+  function renderOpendStatus(status) {
+    if (!status) return;
+    state.opendStatus = status;
+    renderSdkStatus(status.sdk_installed || {}, status.sdk_error || "");
+    renderOpendBinaries(
+      status.detected_binaries,
+      status.active_binary || els.mmsOpndPath?.value.trim() || ""
+    );
+    if (status.tcp_ready) {
+      setOpendLamp(els.mmsLampGateway, "ok");
+      els.mmsGatewayStatus.textContent = `在线 🟢 · ${status.host}:${status.port}`;
+      els.mmsStartHint.textContent = status.has_login_cache
+        ? "网关在线，且检测到本地登录缓存。现在可以测试连接并同步自选股。"
+        : "网关在线。现在可以测试连接并同步自选股。";
+    } else if (status.managed_running) {
+      setOpendLamp(els.mmsLampGateway, "warn");
+      els.mmsGatewayStatus.textContent = `进程已启动 (PID ${status.managed_pid})，等待登录/监听 ${status.host}:${status.port}`;
+      els.mmsStartHint.textContent =
+        "OpenD 已在后台启动。请在桌面 OpenD 窗口完成扫码/登录，本页会自动轮询网关状态。";
+    } else {
+      setOpendLamp(els.mmsLampGateway, "bad");
+      els.mmsGatewayStatus.textContent = `未启动 🔴 · ${status.host}:${status.port}`;
+      els.mmsStartHint.textContent =
+        "未检测到运行中的网关。启动 GUI 后请在桌面 OpenD 窗口完成扫码/登录，本页会自动轮询 90 秒。";
+    }
+    els.mmsStartBtn.disabled = Boolean(status.tcp_ready || status.managed_running);
+    els.mmsStopBtn.disabled = !status.managed_running;
+    const logs = Array.isArray(status.log_tail) ? status.log_tail : [];
+    els.mmsLog.textContent = logs.length ? logs.join("\n") : "暂无日志。";
+  }
+
   function applyMoomooStatus(cfg) {
     state.moomooConfig = cfg;
     if (!cfg) return;
@@ -1367,26 +1858,214 @@
       cfg.groups_text || (Array.isArray(cfg.groups) ? cfg.groups.join(", ") : "");
     els.mmsUsOnly.checked = Boolean(cfg.us_only);
     els.mmsEquitiesOnly.checked = Boolean(cfg.equities_only);
-    const installed = cfg.sdk_installed || {};
-    const present = Object.keys(installed).filter((name) => installed[name]);
-    if (present.length) {
-      els.mmsSdkStatus.textContent = `已检测到 SDK: ${present.join(" / ")}`;
-      els.mmsSdkStatus.classList.remove("error");
-      els.mmsSdkStatus.classList.add("detected");
-    } else {
-      els.mmsSdkStatus.textContent =
-        '未安装 moomoo-api。安装命令：pip install "moomoo-api>=8.0.0"（或 uv pip install moomoo-api）';
-      els.mmsSdkStatus.classList.remove("detected");
-      els.mmsSdkStatus.classList.add("error");
+    els.mmsIncludeSystemGroups.checked = Boolean(cfg.include_system_groups);
+    state.moomooGroupsDefault = !String(els.mmsGroups.value || "").trim();
+    els.mmsOpndMode.value = cfg.opend_mode || "gui";
+    els.mmsOpndPath.value = cfg.opend_path || "";
+    if (
+      cfg.opend_path &&
+      [...els.mmsBinarySelect.options].some((option) => option.value === cfg.opend_path)
+    ) {
+      els.mmsBinarySelect.value = cfg.opend_path;
+      updateSelectedBinaryPath();
     }
+    renderSdkStatus(cfg.sdk_installed || {}, "");
   }
 
   async function loadMoomooConfig() {
     try {
       const res = await fetch("/api/moomoo/config");
-      if (!res.ok) return;
-      applyMoomooStatus(await res.json());
-    } catch (_) {}
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      applyMoomooStatus(data);
+    } catch (err) {
+      renderSdkStatus({}, err.message);
+      setMoomooFeedback(`配置加载失败: ${err.message}`, true);
+    }
+  }
+
+  async function loadMoomooOpEndStatus() {
+    try {
+      const res = await fetch("/api/moomoo/opend/status");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderOpendStatus(data);
+      return data;
+    } catch (err) {
+      renderSdkStatus({}, err.message);
+      setOpendLamp(els.mmsLampBinary, "error");
+      if (els.mmsBinarySelect) {
+        els.mmsBinarySelect.innerHTML = '<option value="">状态读取失败</option>';
+      }
+      setOpendLamp(els.mmsLampGateway, "error");
+      els.mmsGatewayStatus.textContent = `状态读取失败: ${err.message}`;
+      setMoomooFeedback(`OpenD 状态读取失败: ${err.message}`, true);
+      return null;
+    }
+  }
+
+  function clearOpendPoll() {
+    if (state.opendPollTimer) {
+      clearInterval(state.opendPollTimer);
+      state.opendPollTimer = null;
+    }
+    state.opendPollDeadline = 0;
+  }
+
+  async function pollOpendOnce() {
+    if (state.opendPollBusy) return;
+    state.opendPollBusy = true;
+    try {
+      if (Date.now() > state.opendPollDeadline) {
+        clearOpendPoll();
+        setMoomooFeedback(
+          "等待 OpenD 网关超时（90 秒）。请在桌面窗口完成登录，或展开高级设置查看运行日志。",
+          true
+        );
+        return;
+      }
+      const status = await loadMoomooOpEndStatus();
+      if (status?.tcp_ready) {
+        clearOpendPoll();
+        setMoomooFeedback("OpenD 网关已在线，正在自动刷新自选分组...");
+        await testMoomooConnection({ quiet: true });
+      }
+    } finally {
+      state.opendPollBusy = false;
+    }
+  }
+
+  function startOpendPoll() {
+    clearOpendPoll();
+    state.opendPollDeadline = Date.now() + 90000;
+    state.opendPollTimer = setInterval(pollOpendOnce, 2000);
+    pollOpendOnce();
+  }
+
+  function parseGroupSelection() {
+    return new Set(
+      String(els.mmsGroups?.value || "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean)
+    );
+  }
+
+  function updateGroupSelectionSummary() {
+    if (!els.mmsGroupsWrap) return;
+    const boxes = [...els.mmsGroupsWrap.querySelectorAll("input[data-group-name]")];
+    if (!boxes.length) return;
+    const checked = boxes.filter((box) => box.checked);
+    const defaultMode =
+      state.moomooGroupsDefault && !String(els.mmsGroups?.value || "").trim();
+    if (defaultMode) {
+      els.mmsGroupStatus.textContent =
+        "留空 = 自动同步全部自定义分组 + 美股兜底系统分组（大幅减少限频等待）。";
+    } else {
+      const customCount = checked.filter(
+        (box) => box.closest(".opend-group-chip")?.classList.contains("custom")
+      ).length;
+      els.mmsGroupStatus.textContent = `已选择 ${checked.length} 个分组（自定义 ${customCount} / 系统 ${
+        checked.length - customCount
+      }）。`;
+    }
+    boxes.forEach((box) => box.closest(".opend-group-chip")?.classList.toggle("active", box.checked));
+  }
+
+  function renderMoomooGroups(groups) {
+    if (!els.mmsGroupsWrap) return;
+    const list = Array.isArray(groups) ? groups : [];
+    state.moomooGroups = list;
+    if (!list.length) {
+      els.mmsGroupsWrap.innerHTML = '<span class="opend-hint">暂无分组数据，请先测试连接。</span>';
+      els.mmsGroupStatus.textContent = "连接成功后自动加载分组。";
+      return;
+    }
+    const selected = parseGroupSelection();
+    const defaultMode = selected.size === 0;
+    state.moomooGroupsDefault = defaultMode;
+    const customGroups = list.filter((group) => isCustomGroupType(group.group_type));
+    const systemGroups = list.filter((group) => !isCustomGroupType(group.group_type));
+    const defaultChecked = new Set(
+      customGroups.map((group) => String(group.group_name || "")).filter(Boolean)
+    );
+    if (defaultMode) {
+      const fallback = ["美股", "us", "全部"].map((name) => name.toLowerCase());
+      let fallbackGroup = null;
+      for (const wanted of fallback) {
+        fallbackGroup = systemGroups.find(
+          (group) => String(group.group_name || "").trim().toLowerCase() === wanted
+        );
+        if (fallbackGroup) break;
+      }
+      if (fallbackGroup) {
+        defaultChecked.add(String(fallbackGroup.group_name || ""));
+      }
+    }
+
+    const renderChip = (group) => {
+      const name = String(group.group_name || "");
+      const type = String(group.group_type || "");
+      const isCustom = isCustomGroupType(type);
+      const checked = defaultMode
+        ? defaultChecked.has(name)
+        : selected.has(name) || selected.has(name.trim());
+      return `<label class="opend-group-chip ${checked ? "active" : ""} ${
+        isCustom ? "custom" : "system"
+      }" title="${escapeHtml(type || "-")}">
+        <input type="checkbox" data-group-name="${escapeHtml(name)}" ${
+          checked ? "checked" : ""
+        } />
+        <span>${escapeHtml(name)}</span>
+        <em>${isCustom ? "自定义" : "系统"}</em>
+      </label>`;
+    };
+
+    els.mmsGroupsWrap.innerHTML = `
+      <div class="opend-group-section">
+        <div class="opend-group-section-head"><strong>我的自定义分组</strong><span>${customGroups.length}</span></div>
+        <div class="opend-group-chip-list">${
+          customGroups.length
+            ? customGroups.map(renderChip).join("")
+            : '<span class="opend-hint">暂无自定义分组</span>'
+        }</div>
+      </div>
+      <div class="opend-group-section">
+        <div class="opend-group-section-head"><strong>系统分组</strong><span>${systemGroups.length}</span></div>
+        <div class="opend-group-chip-list">${
+          systemGroups.length
+            ? systemGroups.map(renderChip).join("")
+            : '<span class="opend-hint">暂无系统分组</span>'
+        }</div>
+      </div>`;
+    updateGroupSelectionSummary();
+  }
+
+  function syncGroupSelectionToInput() {
+    if (!els.mmsGroupsWrap) return;
+    const boxes = [...els.mmsGroupsWrap.querySelectorAll("input[data-group-name]")];
+    if (!boxes.length) return;
+    const checked = boxes.filter((box) => box.checked).map((box) => box.dataset.groupName).filter(Boolean);
+    if (!checked.length) {
+      els.mmsGroups.value = "";
+      state.moomooGroupsDefault = true;
+      renderMoomooGroups(state.moomooGroups);
+      scheduleMoomooConfigSave();
+      return;
+    }
+    state.moomooGroupsDefault = false;
+    els.mmsGroups.value = checked.join(",");
+    updateGroupSelectionSummary();
+    scheduleMoomooConfigSave();
+  }
+
+  function scheduleMoomooConfigSave() {
+    if (!state.moomooConfig) return;
+    if (state.moomooSaveTimer) clearTimeout(state.moomooSaveTimer);
+    state.moomooSaveTimer = setTimeout(() => {
+      state.moomooSaveTimer = null;
+      saveMoomooConfig({ quiet: true });
+    }, 450);
   }
 
   function moomooFormPayload() {
@@ -1397,12 +2076,16 @@
       groups: els.mmsGroups.value.trim(),
       us_only: els.mmsUsOnly.checked,
       equities_only: els.mmsEquitiesOnly.checked,
+      include_system_groups: els.mmsIncludeSystemGroups.checked,
+      opend_path: els.mmsOpndPath.value.trim(),
+      opend_mode: els.mmsOpndMode.value,
     };
   }
 
-  async function saveMoomooConfig({ syncAfter = false } = {}) {
-    els.mmsFeedback.classList.remove("error");
-    els.mmsFeedback.textContent = "保存中...";
+  async function saveMoomooConfig({ syncAfter = false, quiet = false } = {}) {
+    if (!quiet) {
+      setMoomooFeedback("保存中...");
+    }
     try {
       const res = await fetch("/api/moomoo/config", {
         method: "POST",
@@ -1412,18 +2095,25 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       applyMoomooStatus(data);
-      els.mmsFeedback.textContent = "Moomoo OpenD 配置已保存。";
-      if (syncAfter) await syncWatchlist();
+      if (!quiet) {
+        setMoomooFeedback("Moomoo OpenD 配置已保存。");
+        await loadMoomooOpEndStatus();
+      }
+      if (syncAfter) {
+        await syncWatchlist();
+        closeSettingsModal();
+        switchDockTab("watchlist");
+      }
     } catch (err) {
-      els.mmsFeedback.textContent = `保存失败: ${err.message}`;
-      els.mmsFeedback.classList.add("error");
+      setMoomooFeedback(`保存失败: ${err.message}`, true);
     }
   }
 
-  async function testMoomooConnection() {
+  async function testMoomooConnection({ quiet = false } = {}) {
     els.mmsTestBtn.disabled = true;
-    els.mmsFeedback.classList.remove("error");
-    els.mmsFeedback.textContent = "正在测试 OpenD 连接...";
+    if (!quiet) {
+      setMoomooFeedback("正在测试 OpenD 连接...");
+    }
     try {
       const res = await fetch("/api/moomoo/test", {
         method: "POST",
@@ -1433,19 +2123,100 @@
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
       if (data.ok) {
-        const names = (data.groups || []).map((group) => group.group_name).filter(Boolean);
-        els.mmsFeedback.textContent = `连接成功 · SDK ${data.sdk_used || "-"} · ${data.latency_ms} ms · 分组: ${
-          names.length ? names.join(", ") : "(无)"
-        }`;
+        renderMoomooGroups(data.groups || []);
+        const groups = data.groups || [];
+        setMoomooFeedback(
+          `连接成功 · SDK ${data.sdk_used || "-"} · ${data.latency_ms} ms · 已加载 ${groups.length} 个分组。`
+        );
       } else {
-        els.mmsFeedback.textContent = `连接失败: ${data.error || "未知错误"}`;
-        els.mmsFeedback.classList.add("error");
+        setMoomooFeedback(`连接失败: ${data.error || "未知错误"}`, true);
       }
     } catch (err) {
-      els.mmsFeedback.textContent = `连接失败: ${err.message}`;
-      els.mmsFeedback.classList.add("error");
+      setMoomooFeedback(`连接失败: ${err.message}`, true);
     } finally {
       els.mmsTestBtn.disabled = false;
+    }
+  }
+
+  async function startMoomooOpEnd() {
+    const selected = els.mmsBinarySelect?.selectedOptions?.[0];
+    const binaryPath = els.mmsOpndPath.value.trim() || els.mmsBinarySelect?.value || "";
+    const mode =
+      els.mmsOpndMode.value && els.mmsOpndMode.value !== "auto"
+        ? els.mmsOpndMode.value
+        : selected?.dataset.mode || "auto";
+    els.mmsStartBtn.disabled = true;
+    setMoomooFeedback("正在启动 Moomoo OpenD...");
+    try {
+      const res = await fetch("/api/moomoo/opend/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          binary_path: binaryPath,
+          mode,
+          host: els.mmsHost.value.trim() || "127.0.0.1",
+          port: Number(els.mmsPort.value) || 11111,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderOpendStatus(data);
+      if (data.binary_path) els.mmsOpndPath.value = data.binary_path;
+      if (!data.ok) {
+        setMoomooFeedback(`启动失败: ${data.error || "未知错误"}`, true);
+        return;
+      }
+      setMoomooFeedback(data.message || "OpenD 启动命令已发出。");
+      if (!data.tcp_ready) {
+        startOpendPoll();
+      } else {
+        await testMoomooConnection({ quiet: true });
+      }
+    } catch (err) {
+      setMoomooFeedback(`启动失败: ${err.message}`, true);
+      await loadMoomooOpEndStatus();
+    }
+  }
+
+  async function stopMoomooOpEnd() {
+    clearOpendPoll();
+    els.mmsStopBtn.disabled = true;
+    setMoomooFeedback("正在停止受管 OpenD 进程...");
+    try {
+      const res = await fetch("/api/moomoo/opend/stop", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderOpendStatus(data);
+      setMoomooFeedback(data.ok ? data.message || "OpenD 已停止。" : data.error || "停止失败。", !data.ok);
+    } catch (err) {
+      setMoomooFeedback(`停止失败: ${err.message}`, true);
+      await loadMoomooOpEndStatus();
+    }
+  }
+
+  async function installMoomooSdk() {
+    els.mmsInstallSdkBtn.disabled = true;
+    setMoomooFeedback("正在安装 moomoo-api，可能需要 1-2 分钟...");
+    try {
+      const res = await fetch("/api/moomoo/install-sdk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sdk: "moomoo" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderSdkStatus(data.sdk_installed || {}, "");
+      if (data.ok) {
+        setMoomooFeedback("moomoo-api 安装成功，已自动刷新 SDK 状态。");
+        await loadMoomooConfig();
+      } else {
+        const tail = String(data.output || "").split("\n").slice(-4).join(" | ");
+        setMoomooFeedback(`安装失败: ${data.error || "未知错误"}${tail ? ` · ${tail}` : ""}`, true);
+      }
+    } catch (err) {
+      setMoomooFeedback(`安装失败: ${err.message}`, true);
+    } finally {
+      els.mmsInstallSdkBtn.disabled = false;
     }
   }
 
@@ -1658,15 +2429,195 @@
     } catch (_) {}
   }
 
+  function applyDataSourceBadge(chartData) {
+    if (!chartData || !chartData.source_used) return;
+    const src = chartData.source_used;
+    let label = "Yahoo";
+    if (src === "moomoo") {
+      const match = /opend:([A-Za-z0-9]+)/.exec(chartData.feed || "");
+      label = `Moomoo(${(match && match[1]) || "LV2"})`;
+    } else if (src === "alpaca") {
+      label = `Alpaca(${String(chartData.feed || "iex").toUpperCase()})`;
+    }
+    els.datasourceBtn.textContent = label;
+    els.datasourceBtn.title = chartData.fallback_reason
+      ? String(chartData.fallback_reason)
+      : `数据源：${label}`;
+  }
+
+  function renderMoomooKlineStatus(status) {
+    if (!els.dsMoomooStatusBox) return;
+    if (!status) {
+      els.dsMoomooStatusBox.textContent = "Moomoo K 线状态不可用。";
+      return;
+    }
+    const sdk = status.sdk_installed || {};
+    const sdkText = sdk.moomoo ? "moomoo-api" : sdk.futu ? "futu-api" : "未安装";
+    const connection = status.connected
+      ? "已连接"
+      : status.available
+        ? "OpenD 可达"
+        : "未连接";
+    const subRemain = status.sub_remain == null ? "-" : status.sub_remain;
+    const subUsed = status.sub_used == null ? "-" : status.sub_used;
+    const histRemain = status.history_remain == null ? "-" : status.history_remain;
+    const histUsed = status.history_used == null ? "-" : status.history_used;
+    const error = status.error
+      ? `<div class="ds-moomoo-error">${escapeHtml(status.error)}</div>`
+      : "";
+    els.dsMoomooStatusBox.innerHTML = `
+      <div class="ds-moomoo-status-row">
+        <span>SDK</span><strong>${escapeHtml(sdkText)}</strong>
+        <span>连接</span><strong>${escapeHtml(connection)}</strong>
+        <span>行情权限</span><strong>${escapeHtml(status.us_qot_right || "N/A")}</strong>
+      </div>
+      <div class="ds-moomoo-status-row">
+        <span>实时</span><strong>${status.realtime_capable ? "支持" : "不支持"}</strong>
+        <span>订阅</span><strong>${escapeHtml(`${status.active_subs ?? 0}/${status.max_subs ?? "-"}（剩 ${subRemain}，用 ${subUsed}）`)}</strong>
+        <span>30天历史额度</span><strong>${escapeHtml(`剩 ${histRemain}，用 ${histUsed}`)}</strong>
+      </div>
+      ${error}`;
+  }
+
+  async function loadMoomooKlineStatus(refresh = false) {
+    try {
+      const res = await fetch(`/api/moomoo/kline/status?refresh=${refresh ? "true" : "false"}`);
+      if (!res.ok) return;
+      renderMoomooKlineStatus(await res.json());
+    } catch (_) {}
+  }
+
+  function closeKlineStream() {
+    if (state.streamResyncTimer) {
+      clearTimeout(state.streamResyncTimer);
+      state.streamResyncTimer = null;
+    }
+    if (state.klineEventSource) {
+      state.klineEventSource.close();
+      state.klineEventSource = null;
+    }
+    state.klineStreamConnected = false;
+    els.liveTickPill?.classList.remove("streaming");
+  }
+
+  function barTimeIsNewer(candidate, previous) {
+    if (previous == null) return true;
+    if (typeof candidate === "number" && typeof previous === "number") return candidate > previous;
+    return String(candidate) > String(previous);
+  }
+
+  function handleKlineEvent(data) {
+    if (!state.chartPayload || !state.candleSeries || !data) return;
+    const candles = state.chartPayload.candles || [];
+    const bar = {
+      time: data.time,
+      open: Number(data.open),
+      high: Number(data.high),
+      low: Number(data.low),
+      close: Number(data.close),
+    };
+    if (!Number.isFinite(bar.close)) return;
+    const idx = candles.findIndex((c) => c.time === bar.time);
+    let prevClose = null;
+    if (idx >= 0) {
+      prevClose = idx > 0 ? candles[idx - 1].close : candles[idx].close;
+      candles[idx] = { ...candles[idx], ...bar };
+    } else {
+      prevClose = candles.length ? candles[candles.length - 1].close : bar.open;
+      candles.push(bar);
+    }
+    state.candleSeries.update(bar);
+
+    const volume = Number(data.volume) || 0;
+    const volumes = state.chartPayload.volumes || (state.chartPayload.volumes = []);
+    const vbar = {
+      time: bar.time,
+      value: volume,
+      color: bar.close >= bar.open ? "rgba(16, 185, 129, 0.72)" : "rgba(244, 63, 94, 0.72)",
+    };
+    const vidx = volumes.findIndex((v) => v.time === bar.time);
+    if (vidx >= 0) volumes[vidx] = { ...volumes[vidx], ...vbar };
+    else volumes.push(vbar);
+    const volInfo = state.subSeriesInfo.find((s) => s.subId === "VOL");
+    volInfo?.seriesRefs?.vol?.update(vbar);
+
+    const pct = prevClose ? ((bar.close - prevClose) / prevClose) * 100 : 0;
+    els.liveTickPrice.textContent = `${bar.close} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)`;
+    els.liveTickPill?.classList.add("streaming");
+    if (!state.userHoveringChart) {
+      const cls = pct >= 0 ? "pos" : "neg";
+      els.hudOhlcv.innerHTML =
+        `<strong>${escapeHtml(state.symbol)}</strong> · ${escapeHtml(state.interval.toUpperCase())} · ${escapeHtml(String(bar.time))} ` +
+        `开 ${bar.open} 高 ${bar.high} 低 ${bar.low} 收 <strong class="${cls}">${bar.close} (${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%)</strong>`;
+    }
+
+    if (state.lastBarTime !== null && barTimeIsNewer(bar.time, state.lastBarTime)) {
+      if (state.streamResyncTimer) clearTimeout(state.streamResyncTimer);
+      state.streamResyncTimer = setTimeout(() => {
+        state.streamResyncTimer = null;
+        refreshAll();
+      }, 1500);
+    }
+    state.lastBarTime = bar.time;
+  }
+
+  function connectKlineStream(symbol, interval, prepost) {
+    if (typeof window.EventSource === "undefined") return;
+    closeKlineStream();
+    const qs = new URLSearchParams({
+      symbol,
+      interval,
+      prepost: prepost ? "true" : "false",
+    });
+    const source = new EventSource(`/api/chart-stream?${qs.toString()}`);
+    state.klineEventSource = source;
+    source.addEventListener("status", (event) => {
+      let payload = {};
+      try {
+        payload = JSON.parse(event.data || "{}");
+      } catch (_) {}
+      if (payload.connected) {
+        state.klineStreamConnected = true;
+        els.liveTickPill?.classList.add("streaming");
+      } else {
+        state.klineStreamConnected = false;
+        els.liveTickPill?.classList.remove("streaming");
+        closeKlineStream();
+      }
+    });
+    source.addEventListener("kline", (event) => {
+      try {
+        handleKlineEvent(JSON.parse(event.data || "{}"));
+      } catch (_) {}
+    });
+    source.addEventListener("heartbeat", () => {
+      state.klineStreamConnected = true;
+    });
+    source.onerror = () => {
+      if (state.klineEventSource === source) closeKlineStream();
+    };
+  }
+
   async function loadDataSourceStatus() {
     try {
       const res = await fetch("/api/data-source/config");
       if (!res.ok) return;
       const ds = await res.json();
+      state.dataSourceConfig = ds;
       els.dsSource.value = ds.source || "auto";
       els.dsFeed.value = ds.alpaca_feed || "iex";
       els.dsKeyHint.textContent = ds.alpaca_configured ? `(已配置 ${ds.alpaca_key_preview})` : "(未配置)";
-      els.datasourceBtn.textContent = ds.alpaca_configured && ds.source !== "yfinance" ? `Alpaca(${ds.alpaca_feed.toUpperCase()})` : "Yahoo";
+      if (els.dsMoomooEnabled) els.dsMoomooEnabled.checked = ds.moomoo_kline_enabled !== false;
+      if (els.dsMoomooStream) els.dsMoomooStream.checked = ds.moomoo_kline_stream !== false;
+      if (els.dsMoomooAutype) els.dsMoomooAutype.value = ds.moomoo_kline_autype || "qfq";
+      if (els.dsMoomooSession) els.dsMoomooSession.value = ds.moomoo_kline_session || "eth";
+      if (els.dsMoomooMaxSubs) els.dsMoomooMaxSubs.value = ds.moomoo_kline_max_subs || 40;
+      if (!state.chartPayload) {
+        if (ds.source === "moomoo") els.datasourceBtn.textContent = "Moomoo(LV2)";
+        else if (ds.source === "yfinance") els.datasourceBtn.textContent = "Yahoo";
+        else if (ds.alpaca_configured) els.datasourceBtn.textContent = `Alpaca(${String(ds.alpaca_feed || "iex").toUpperCase()})`;
+      }
+      loadMoomooKlineStatus(false);
     } catch (_) {}
   }
 
@@ -1967,16 +2918,68 @@
   els.wlSyncBtn?.addEventListener("click", syncWatchlist);
   els.wlSettingsBtn?.addEventListener("click", () => openModal("moomoo"));
   els.wlGroupSelect?.addEventListener("change", refreshWatchlistGroup);
+  els.wlSchedEnabled?.addEventListener("change", updateWatchlistScheduler);
+  els.wlSchedInterval?.addEventListener("change", updateWatchlistScheduler);
   els.wlImportBtn?.addEventListener("click", importWatchlist);
   els.wlTableWrap?.addEventListener("click", (e) => {
+    const groupTag = e.target.closest(".wl-group-tag");
+    if (groupTag?.dataset.groupName) {
+      els.wlGroupSelect.value = groupTag.dataset.groupName;
+      refreshWatchlistGroup();
+      return;
+    }
     const row = e.target.closest("tr.clickable-row");
     if (!row?.dataset.symbol) return;
     state.symbol = row.dataset.symbol;
     refreshAll();
   });
-  els.mmsTestBtn?.addEventListener("click", testMoomooConnection);
+  els.wlSyncSummary?.addEventListener("click", (e) => {
+    const copyBtn = e.target.closest(".wl-copy-btn");
+    if (copyBtn) {
+      copyWatchlistCodes(copyBtn.dataset.copy || "", copyBtn);
+      return;
+    }
+    if (e.target.closest("[data-wl-log-toggle]")) {
+      state.wlLogExpanded = !state.wlLogExpanded;
+      renderWatchlistSummary(state.watchlist);
+    }
+  });
+  els.mmsTestBtn?.addEventListener("click", () => testMoomooConnection());
   els.mmsSaveBtn?.addEventListener("click", () => saveMoomooConfig());
   els.mmsSaveSyncBtn?.addEventListener("click", () => saveMoomooConfig({ syncAfter: true }));
+  els.mmsStartBtn?.addEventListener("click", startMoomooOpEnd);
+  els.mmsStopBtn?.addEventListener("click", stopMoomooOpEnd);
+  els.mmsInstallSdkBtn?.addEventListener("click", installMoomooSdk);
+  els.mmsRefreshStatusBtn?.addEventListener("click", loadMoomooOpEndStatus);
+  els.mmsLogRefreshBtn?.addEventListener("click", loadMoomooOpEndStatus);
+  els.mmsBinarySelect?.addEventListener("change", () => {
+    const option = els.mmsBinarySelect.selectedOptions?.[0];
+    if (option?.value) els.mmsOpndPath.value = option.value;
+    if (option?.dataset.mode) els.mmsOpndMode.value = option.dataset.mode;
+    updateSelectedBinaryPath();
+  });
+  els.mmsGroupsWrap?.addEventListener("change", (e) => {
+    if (e.target.matches("input[data-group-name]")) syncGroupSelectionToInput();
+  });
+  els.mmsSelectCustomBtn?.addEventListener("click", () => {
+    const names = (state.moomooGroups || [])
+      .filter((group) => isCustomGroupType(group.group_type))
+      .map((group) => String(group.group_name || ""))
+      .filter(Boolean);
+    els.mmsGroups.value = names.join(",");
+    state.moomooGroupsDefault = false;
+    renderMoomooGroups(state.moomooGroups);
+    scheduleMoomooConfigSave();
+  });
+  els.mmsClearGroupsBtn?.addEventListener("click", () => {
+    els.mmsGroups.value = "";
+    state.moomooGroupsDefault = true;
+    renderMoomooGroups(state.moomooGroups);
+    scheduleMoomooConfigSave();
+  });
+  els.mmsGroups?.addEventListener("change", () => {
+    if (state.moomooGroups.length) renderMoomooGroups(state.moomooGroups);
+  });
 
   els.btRunBtn.addEventListener("click", runBacktest);
 
@@ -2079,6 +3082,15 @@
     els.cfgFeedback.classList.toggle("error", isError);
   }
 
+  function closeSettingsModal() {
+    els.settingsModal.classList.add("hidden");
+    clearOpendPoll();
+    if (state.moomooSaveTimer) {
+      clearTimeout(state.moomooSaveTimer);
+      state.moomooSaveTimer = null;
+    }
+  }
+
   function openModal(tabName = "llm") {
     document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.modalTab === tabName));
     els.llmConfigForm.classList.toggle("hidden", tabName !== "llm");
@@ -2086,7 +3098,8 @@
     els.moomooConfigForm.classList.toggle("hidden", tabName !== "moomoo");
     setLlmFeedback("");
     els.dsFeedback.textContent = "";
-    els.mmsFeedback.textContent = "";
+    setMoomooFeedback("");
+    if (tabName !== "moomoo") clearOpendPoll();
     els.settingsModal.classList.remove("hidden");
     if (tabName === "llm") {
       syncLlmForm();
@@ -2095,6 +3108,14 @@
       }
     } else if (tabName === "moomoo") {
       loadMoomooConfig();
+      loadMoomooOpEndStatus().then((status) => {
+        if (!status) return;
+        if (status.tcp_ready) {
+          testMoomooConnection({ quiet: true });
+        } else if (status.managed_running) {
+          startOpendPoll();
+        }
+      });
     }
   }
   document.querySelectorAll(".modal-tab-btn").forEach((btn) =>
@@ -2102,9 +3123,9 @@
   );
   els.settingsBtn.addEventListener("click", () => openModal("llm"));
   els.datasourceBtn.addEventListener("click", () => openModal("datasource"));
-  els.modalCloseBtn.addEventListener("click", () => els.settingsModal.classList.add("hidden"));
+  els.modalCloseBtn.addEventListener("click", closeSettingsModal);
   els.settingsModal.addEventListener("click", (e) => {
-    if (e.target === els.settingsModal) els.settingsModal.classList.add("hidden");
+    if (e.target === els.settingsModal) closeSettingsModal();
   });
 
   function changeLlmProvider(provider) {
@@ -2236,6 +3257,7 @@
 
   async function saveDataSourceConfig(clearKeys = false) {
     els.dsFeedback.textContent = "保存中...";
+    closeKlineStream();
     const res = await fetch("/api/data-source/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2245,6 +3267,11 @@
         alpaca_api_secret: clearKeys ? "" : els.dsApiSecret.value,
         alpaca_feed: els.dsFeed.value,
         clear_alpaca_keys: clearKeys,
+        moomoo_kline_enabled: els.dsMoomooEnabled?.checked,
+        moomoo_kline_stream: els.dsMoomooStream?.checked,
+        moomoo_kline_autype: els.dsMoomooAutype?.value,
+        moomoo_kline_session: els.dsMoomooSession?.value,
+        moomoo_kline_max_subs: Number(els.dsMoomooMaxSubs?.value) || 40,
       }),
     });
     if (res.ok) {
@@ -2254,7 +3281,8 @@
       await loadDataSourceStatus();
       refreshAll();
     } else {
-      els.dsFeedback.textContent = `保存失败 HTTP ${res.status}`;
+      const out = await res.json().catch(() => ({}));
+      els.dsFeedback.textContent = `保存失败: ${out.detail || out.error || `HTTP ${res.status}`}`;
     }
   }
   els.dsConfigForm.addEventListener("submit", (e) => {
@@ -2264,23 +3292,66 @@
   els.dsClearBtn.addEventListener("click", () => saveDataSourceConfig(true));
   els.dsTestBtn.addEventListener("click", async () => {
     els.dsFeedback.textContent = "正在测试 Alpaca 连接...";
-    const res = await fetch("/api/data-source/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        alpaca_api_key: els.dsApiKey.value,
-        alpaca_api_secret: els.dsApiSecret.value,
-        alpaca_feed: els.dsFeed.value,
-      }),
-    });
-    const out = await res.json().catch(() => ({}));
-    els.dsFeedback.textContent = res.ok ? `连接成功: ${out.message || "OK"}` : `连接失败: ${out.detail || res.status}`;
+    try {
+      const res = await fetch("/api/data-source/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "alpaca",
+          alpaca_api_key: els.dsApiKey.value,
+          alpaca_api_secret: els.dsApiSecret.value,
+          alpaca_feed: els.dsFeed.value,
+        }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.ok) {
+        els.dsFeedback.textContent = `连接成功: ${out.message || `拿到 ${out.bars ?? 0} 根 K 线`}`;
+        els.dsFeedback.classList.remove("neg");
+      } else {
+        els.dsFeedback.textContent = `连接失败: ${out.error || out.detail || `HTTP ${res.status}`}`;
+        els.dsFeedback.classList.add("neg");
+      }
+    } catch (err) {
+      els.dsFeedback.textContent = `连接失败: ${err.message}`;
+      els.dsFeedback.classList.add("neg");
+    }
   });
+  els.dsMoomooTestBtn?.addEventListener("click", async () => {
+    els.dsFeedback.textContent = "正在测试 Moomoo OpenD K 线...";
+    try {
+      const res = await fetch("/api/data-source/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "moomoo" }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.ok) {
+        els.dsFeedback.textContent = `Moomoo K 线正常: ${out.message || `拿到 ${out.bars ?? 0} 根`}`;
+        els.dsFeedback.classList.remove("neg");
+      } else {
+        els.dsFeedback.textContent = `Moomoo K 线失败: ${out.error || out.detail || `HTTP ${res.status}`}`;
+        els.dsFeedback.classList.add("neg");
+      }
+      loadMoomooKlineStatus(true);
+    } catch (err) {
+      els.dsFeedback.textContent = `Moomoo K 线失败: ${err.message}`;
+      els.dsFeedback.classList.add("neg");
+    }
+  });
+  els.dsOpenOpendBtn?.addEventListener("click", () => openModal("moomoo"));
 
   if (window.ResizeObserver) {
     const ro = new ResizeObserver(relayoutCharts);
     ro.observe(els.chartMainWrap);
   }
+
+  els.chartMainWrap.addEventListener("mouseenter", () => {
+    state.userHoveringChart = true;
+  });
+  els.chartMainWrap.addEventListener("mouseleave", () => {
+    state.userHoveringChart = false;
+  });
+  window.addEventListener("beforeunload", closeKlineStream);
 
   // Boot
   refreshAll();
@@ -2290,4 +3361,5 @@
   loadDataSourceStatus();
   loadChatSessions();
   setInterval(loadAlerts, 30000);
+  setInterval(loadWatchlist, 60000);
 })();

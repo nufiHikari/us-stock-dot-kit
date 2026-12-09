@@ -59,9 +59,36 @@ tvdot screen --universe watchlist
 tvdot screen --universe "watchlist:美股核心"
 ```
 
+Web「设置 → Moomoo OpenD」提供零命令行 3 步向导：自动探测并一键启动本机 OpenD（GUI/CLI）、一键安装 `moomoo-api`、自动轮询网关状态、可视化勾选自选分组并一键同步。同步引擎默认只拉取全部**自定义分组 + 1 个美股兜底系统分组**（留空 `MOOMOO_GROUPS` 即启用），并内置 9 次/31 秒滑动窗口限频与自动退避重试；同步日志支持展开/收起，避免数百只新增代码刷屏。**本工具不采集或保存任何 Moomoo 账号密码**，登录只在官方 OpenD 桌面窗口完成。
+
+底部「自选股」Dock 还提供**每 15 分钟后台定时同步**（默认开启，可在工具栏勾选「定时同步」并选择 5/15/30/60/120 分钟）：后台循环每 30 秒检查一次是否到期，OpenD/SDK 不可达时静默跳过并保留本地 `watchlists.json` 缓存，只有真正同步成功才刷新计时；手动点击「↻ 同步 Moomoo」也会重置下一轮计时。定时同步与手动同步共享互斥锁，重复触发会返回 HTTP 409 而不会覆盖正在进行的进度。
+
 配置项（写入 `.env`，也可在 Web「设置 → Moomoo OpenD」中修改）：
-`MOOMOO_HOST`（默认 `127.0.0.1`）、`MOOMOO_PORT`（默认 `11111`）、`MOOMOO_SDK`（`moomoo|auto|futu`）、`MOOMOO_GROUPS`（逗号分隔分组名，留空=全部）、`MOOMOO_US_ONLY`（默认 `true`）、`MOOMOO_EQUITIES_ONLY`（默认 `true`，仅保留正股与 ETF）。
+`MOOMOO_HOST`（默认 `127.0.0.1`）、`MOOMOO_PORT`（默认 `11111`）、`MOOMOO_SDK`（`moomoo|auto|futu`）、`MOOMOO_GROUPS`（逗号分隔分组名，留空=全部）、`MOOMOO_US_ONLY`（默认 `true`）、`MOOMOO_EQUITIES_ONLY`（默认 `true`，仅保留正股与 ETF）、`MOOMOO_OPEND_PATH`（OpenD 可执行文件路径，留空自动探测）、`MOOMOO_OPEND_MODE`（默认 `gui`，可选 `gui|cli|auto`）、`MOOMOO_INCLUDE_SYSTEM_GROUPS`（默认 `false`，仅同步自定义分组 + 美股兜底；设为 `true` 才同步全部系统分组）、`MOOMOO_WATCHLIST_AUTO_SYNC`（默认 `true`，是否开启后台定时同步）、`MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES`（默认 `15`，自动同步间隔分钟，安全限制在 `1..1440`）。
 
 同步结果写入 `outputs/watchlists.json`，Web 顶栏快切、底部「自选股」Dock、选股池 `watchlist` / `watchlist:<分组>`、AI Copilot 自选股意图与 MCP `us_stock_watchlist` 工具均读取该本地缓存。
+
+### Moomoo OpenD LV2 K 线数据源与实时推送（可选）
+
+除自选股同步外，Moomoo OpenD 还可作为**看盘 / 预警的优先 K 线数据源**：通过 `get_cur_kline` 与实时推送获取美股正股 / ETF 行情，**看盘与预警不消耗 30 天历史 K 线额度**，仅在需要更长历史时自动用 `request_history_kline` 回补（内置 55 次 / 31 秒限频、分页上限与 5 分钟历史缓存）。Web 主图在具备实时权限（`LV1/LV2/LV3/SF`）且开启 SSE 时会通过 `/api/chart-stream` 增量更新最后一根 K 线。
+
+按调用场景自动分流，保护 Moomoo 额度：
+
+- `interactive`（默认）：Web 看盘、多周期简报、AI Agent 上下文、单股分析/回测、CLI 画图/指标、MCP 单股工具 → 优先 Moomoo OpenD，失败自动回退 Alpaca → Yahoo。
+- `alert`：定时/手动预警评估 → 优先 Moomoo OpenD。
+- `batch`：批量选股器**强制绕开 Moomoo**，改走 Alpaca → Yahoo，并在结果 `note` 中提示额度保护。
+- 非美股特殊符号（加密 `*-USD`、指数 `^*`、期货/外汇含 `=`、`HK.`/`SH.` 等非美前缀、OCC 期权代码）即使在 `interactive`/`alert` 下也会自动跳过 Moomoo。
+
+配置项（写入 `.env`，也可在 Web「设置 → 行情数据源」中修改）：
+`DATA_SOURCE`（`auto|moomoo|alpaca|yfinance`，默认 `auto`）、`MOOMOO_KLINE_ENABLED`（默认 `true`）、`MOOMOO_KLINE_AUTYPE`（`qfq|hfq|none`，默认 `qfq`）、`MOOMOO_KLINE_SESSION`（`eth|all`，默认 `eth`）、`MOOMOO_KLINE_MAX_SUBS`（`5..200`，默认 `40` 本地订阅软上限）、`MOOMOO_KLINE_STREAM`（默认 `true`，Web 主图 SSE 实时推送）。
+
+CLI 单股画图与指标可直接指定数据源与时段：
+
+```bash
+tvdot chart NVDA --interval 15m --period 5d --source moomoo --prepost
+tvdot indicators SPY --interval 15m --source auto --prepost --json
+```
+
+未安装 SDK 或 OpenD 未启动时，上述配置不会阻塞 Web / CLI / MCP，系统会按路由矩阵自动使用 Alpaca 或 Yahoo Finance。
 
 更多关于 ChatGPT Dot 的配置说明请见 [`DOT_SETUP_PROMPT.md`](./DOT_SETUP_PROMPT.md) 与 [`SKILL.md`](./SKILL.md)。

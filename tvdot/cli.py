@@ -28,7 +28,13 @@ from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
 
 def _cmd_chart(args: argparse.Namespace) -> int:
     sym = args.symbol.strip().upper()
-    df = fetch_ohlcv(sym, period=args.period, interval=args.interval)
+    df = fetch_ohlcv(
+        sym,
+        period=args.period,
+        interval=args.interval,
+        prepost=args.prepost,
+        source=args.source,
+    )
     if df.empty:
         print(f"Error: No data found for {sym}", file=sys.stderr)
         return 1
@@ -64,7 +70,13 @@ def _cmd_chart(args: argparse.Namespace) -> int:
 
 def _cmd_indicators(args: argparse.Namespace) -> int:
     sym = args.symbol.strip().upper()
-    df = fetch_ohlcv(sym, period=args.period, interval=args.interval)
+    df = fetch_ohlcv(
+        sym,
+        period=args.period,
+        interval=args.interval,
+        prepost=args.prepost,
+        source=args.source,
+    )
     if df.empty:
         print(f"Error: No data found for {sym}", file=sys.stderr)
         return 1
@@ -320,6 +332,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_chart.add_argument("--subplots", default="RSI,MACD", help="Comma-separated subplots: RSI,MACD,KDJ,ADX")
     p_chart.add_argument("--format", choices=["both", "png", "html"], default="both")
     p_chart.add_argument("--html-engine", choices=["lightweight", "plotly"], default="lightweight")
+    p_chart.add_argument("--source", choices=["auto", "moomoo", "alpaca", "yfinance"], default=None)
+    p_chart.add_argument("--prepost", action="store_true", default=False, help="Include pre/post-market bars")
     p_chart.add_argument("--out", default="outputs", help="Output directory")
     p_chart.set_defaults(func=_cmd_chart)
 
@@ -330,6 +344,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ind.add_argument("--interval", default="1d")
     p_ind.add_argument("--tail", type=int, default=10)
     p_ind.add_argument("--json", action="store_true")
+    p_ind.add_argument("--source", choices=["auto", "moomoo", "alpaca", "yfinance"], default=None)
+    p_ind.add_argument("--prepost", action="store_true", default=False, help="Include pre/post-market bars")
     p_ind.set_defaults(func=_cmd_indicators)
 
     # screen
