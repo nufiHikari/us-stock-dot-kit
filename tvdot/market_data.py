@@ -12,6 +12,8 @@ import httpx
 import pandas as pd
 import yfinance as yf
 
+from tvdot.watchlist import get_watchlist_symbols
+
 # In-memory TTL cache: key -> (expires_at, value)
 _CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -427,7 +429,14 @@ def resolve_symbols(universe: str | None = None, symbols: str | None = None) -> 
                 seen.add(s)
                 unique.append(s)
         return unique
-    key = (universe or "us_top50").strip().lower()
+    raw_key = (universe or "us_top50").strip()
+    key = raw_key.lower()
+    if key == "watchlist" or key.startswith("watchlist:"):
+        group = raw_key.split(":", 1)[1].strip() if ":" in raw_key else None
+        resolved = get_watchlist_symbols(group)
+        if not resolved:
+            raise ValueError("本地自选股列表为空，请先同步 Moomoo 自选股或手动导入代码。")
+        return resolved
     if key not in UNIVERSES:
         raise ValueError(f"Unknown universe '{key}'. Available: {', '.join(UNIVERSES)}")
     return list(UNIVERSES[key])

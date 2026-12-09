@@ -18,9 +18,11 @@ from tvdot.alerts import (
 )
 from tvdot.analyze import analyze_symbol, format_analysis_markdown
 from tvdot.backtest import BACKTEST_STRATEGIES, format_backtest_markdown, run_backtest
+from tvdot import watchlist as watchlist_store
 from tvdot.chart import render_lightweight_html, render_plotly_html, render_png_chart
 from tvdot.indicators import compute_indicators, compute_signal_summary, sanitize_records
 from tvdot.market_data import UNIVERSES, fetch_ohlcv
+from tvdot.moomoo_sync import fetch_moomoo_watchlist, get_moomoo_settings, test_moomoo_connection
 from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
 
 
@@ -92,21 +94,118 @@ def _cmd_indicators(args: argparse.Namespace) -> int:
 
 
 def _cmd_screen(args: argparse.Namespace) -> int:
-    payload = screen_us_stocks(
-        universe=args.universe,
-        symbols=args.symbols,
-        strategy=args.strategy,
-        expr=args.expr,
-        period=args.period,
-        interval=args.interval,
-        top=args.top,
-        source=args.source,
-    )
+    try:
+        payload = screen_us_stocks(
+            universe=args.universe,
+            symbols=args.symbols,
+            strategy=args.strategy,
+            expr=args.expr,
+            period=args.period,
+            interval=args.interval,
+            top=args.top,
+            source=args.source,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
         print(format_screen_markdown(payload))
     return 0
+
+
+def _cmd_watchlist(args: argparse.Namespace) -> int:
+    sub = args.watchlist_cmd
+    store_path = watchlist_store.DEFAULT_WATCHLIST_PATH
+
+    if sub == "groups":
+        result = test_moomoo_connection(host=args.host, port=args.port, sdk=args.sdk)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        elif not result["ok"]:
+            print(f"连接失败: {result['error']}", file=sys.stderr)
+        else:
+            print(
+                f"## Moomoo OpenD 分组 ({result['sdk_used'] or '-'} · "
+                f"{result['host']}:{result['port']})"
+            )
+            if not result["groups"]:
+                print("(未发现分组)")
+            for group in result["groups"]:
+                print(f"- {group['group_name']} ({group['group_type'] or '-'})")
+        return 0 if result["ok"] else 1
+
+    if sub == "sync":
+        settings = get_moomoo_settings()
+        groups = args.groups if args.groups else settings["groups"]
+        try:
+            fetched = fetch_moomoo_watchlist(
+                host=args.host,
+                port=args.port,
+                sdk=args.sdk,
+                groups=groups,
+                us_only=not args.all_markets,
+                equities_only=not args.include_derivatives,
+            )
+        except (ConnectionError, RuntimeError, ValueError) as exc:
+            print(f"同步失败: {exc}", file=sys.stderr)
+            return 1
+        saved = watchlist_store.save_synced_watchlist(
+            fetched["groups"],
+            sync_meta={
+                "source": fetched.get("source", ""),
+                "host": fetched.get("host", ""),
+                "port": fetched.get("port", 0),
+                "synced_at_utc": fetched.get("synced_at_utc", ""),
+                "skipped": fetched.get("skipped", {}),
+                "warnings": fetched.get("warnings", []),
+            },
+            replace=not args.append,
+            store_path=store_path,
+        )
+        snapshot = watchlist_store.get_watchlist_snapshot(store_path=store_path)
+        if args.json:
+            print(
+                json.dumps(
+                    {"snapshot": snapshot, "sync": saved["last_sync"]},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(watchlist_store.format_watchlist_markdown(snapshot, "ALL"))
+        return 0
+
+    if sub == "list":
+        snapshot = watchlist_store.get_watchlist_snapshot(
+            store_path=store_path, group=args.group or None
+        )
+        if args.json:
+            print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        else:
+            print(watchlist_store.format_watchlist_markdown(snapshot, args.group or None))
+        return 0
+
+    if sub == "import":
+        try:
+            watchlist_store.import_manual_watchlist(
+                args.group,
+                args.symbols,
+                replace=args.replace,
+                store_path=store_path,
+            )
+        except ValueError as exc:
+            print(f"导入失败: {exc}", file=sys.stderr)
+            return 1
+        snapshot = watchlist_store.get_watchlist_snapshot(store_path=store_path)
+        if args.json:
+            print(json.dumps(snapshot, ensure_ascii=False, indent=2))
+        else:
+            print(watchlist_store.format_watchlist_markdown(snapshot, args.group or None))
+        return 0
+
+    return 1
 
 
 def _cmd_alert(args: argparse.Namespace) -> int:
@@ -235,7 +334,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # screen
     p_scr = sub.add_parser("screen", help="Screen US stocks by preset strategy or custom expression")
-    p_scr.add_argument("--universe", choices=list(UNIVERSES.keys()), default="us_top50")
+    p_scr.add_argument(
+        "--universe",
+        default="us_top50",
+        help=(
+            "Universe preset (us_top50/mag7/semis/etfs), watchlist, or "
+            "watchlist:<group_name> (default: us_top50)"
+        ),
+    )
     p_scr.add_argument("--symbols", help="Comma-separated tickers (overrides --universe)")
     p_scr.add_argument("--strategy", choices=list(STRATEGIES.keys()), default="all")
     p_scr.add_argument("--expr", help='Safe filter expression, e.g. "RSI < 35 and CLOSE > SMA200"')
@@ -245,6 +351,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_scr.add_argument("--source", choices=["yfinance", "tvscreener"], default="yfinance")
     p_scr.add_argument("--json", action="store_true")
     p_scr.set_defaults(func=_cmd_screen)
+
+    # watchlist
+    p_wl = sub.add_parser("watchlist", help="Sync and manage local Moomoo watchlists")
+    wl_sub = p_wl.add_subparsers(dest="watchlist_cmd", required=True)
+
+    p_wl_groups = wl_sub.add_parser("groups", help="List Moomoo OpenD watchlist groups")
+    p_wl_groups.add_argument("--host", default=None, help="OpenD host (default: MOOMOO_HOST)")
+    p_wl_groups.add_argument("--port", type=int, default=None, help="OpenD port (default: MOOMOO_PORT)")
+    p_wl_groups.add_argument("--sdk", choices=["moomoo", "auto", "futu"], default=None)
+    p_wl_groups.add_argument("--json", action="store_true")
+    p_wl_groups.set_defaults(func=_cmd_watchlist)
+
+    p_wl_sync = wl_sub.add_parser("sync", help="Pull watchlists from Moomoo OpenD into local cache")
+    p_wl_sync.add_argument("--host", default=None, help="OpenD host (default: MOOMOO_HOST)")
+    p_wl_sync.add_argument("--port", type=int, default=None, help="OpenD port (default: MOOMOO_PORT)")
+    p_wl_sync.add_argument("--sdk", choices=["moomoo", "auto", "futu"], default=None)
+    p_wl_sync.add_argument(
+        "--group",
+        dest="groups",
+        action="append",
+        default=None,
+        help="Sync only this group (repeatable; default: MOOMOO_GROUPS or all)",
+    )
+    p_wl_sync.add_argument("--all-markets", action="store_true", help="Keep non-US markets")
+    p_wl_sync.add_argument(
+        "--include-derivatives",
+        action="store_true",
+        help="Keep options/indexes in addition to stocks/ETFs",
+    )
+    p_wl_sync.add_argument("--append", action="store_true", help="Merge into existing local groups")
+    p_wl_sync.add_argument("--json", action="store_true")
+    p_wl_sync.set_defaults(func=_cmd_watchlist)
+
+    p_wl_list = wl_sub.add_parser("list", help="Show the local watchlist cache")
+    p_wl_list.add_argument("--group", default="", help="Group name (default: active group)")
+    p_wl_list.add_argument("--json", action="store_true")
+    p_wl_list.set_defaults(func=_cmd_watchlist)
+
+    p_wl_import = wl_sub.add_parser("import", help="Import manually pasted tickers or CSV")
+    p_wl_import.add_argument("--group", default=watchlist_store.DEFAULT_MANUAL_GROUP)
+    p_wl_import.add_argument("--symbols", required=True, help="Tickers or CSV text")
+    p_wl_import.add_argument("--replace", action="store_true", help="Replace the target group")
+    p_wl_import.add_argument("--json", action="store_true")
+    p_wl_import.set_defaults(func=_cmd_watchlist)
 
     # alert
     p_al = sub.add_parser("alert", help="Manage and evaluate scheduled US stock alert rules")

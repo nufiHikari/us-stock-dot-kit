@@ -21,7 +21,13 @@ from tvdot.backtest import format_backtest_markdown, run_backtest
 from tvdot.chart import render_lightweight_html, render_png_chart
 from tvdot.indicators import compute_signal_summary
 from tvdot.market_data import fetch_ohlcv
+from tvdot.moomoo_sync import fetch_moomoo_watchlist, get_moomoo_settings
 from tvdot.screener import format_screen_markdown, screen_us_stocks
+from tvdot.watchlist import (
+    format_watchlist_markdown,
+    get_watchlist_snapshot,
+    save_synced_watchlist,
+)
 
 mcp = FastMCP("us-stock-dot-kit", stateless_http=True)
 
@@ -107,6 +113,43 @@ def us_stock_generate_chart(
     png_path = render_png_chart(df, symbol, out_dir / f"{symbol.upper()}_{interval}.png", interval=interval, overlays=overlays, subplots=subplots)
     html_path = render_lightweight_html(df, symbol, out_dir / f"{symbol.upper()}_{interval}.html", interval=interval)
     return json.dumps({"symbol": symbol.upper(), "png_path": str(png_path), "html_path": str(html_path)})
+
+
+@mcp.tool()
+def us_stock_watchlist(action: str = "list", group: str = "") -> str:
+    """Read the local Moomoo watchlist cache (action='list') or pull from OpenD (action='sync')."""
+    act = (action or "list").strip().lower()
+    if act == "sync":
+        settings = get_moomoo_settings()
+        try:
+            fetched = fetch_moomoo_watchlist(
+                groups=settings["groups"],
+                us_only=settings["us_only"],
+                equities_only=settings["equities_only"],
+            )
+        except Exception as exc:
+            return (
+                f"> **Moomoo 同步失败**：{exc}\n\n"
+                "请先启动 Moomoo OpenD 网关并确认 Host / Port，"
+                "或安装 `moomoo-api` 后重试；也可继续使用本地手动导入的自选股缓存。"
+            )
+        save_synced_watchlist(
+            fetched["groups"],
+            sync_meta={
+                "source": fetched.get("source", ""),
+                "host": fetched.get("host", ""),
+                "port": fetched.get("port", 0),
+                "synced_at_utc": fetched.get("synced_at_utc", ""),
+                "skipped": fetched.get("skipped", {}),
+                "warnings": fetched.get("warnings", []),
+            },
+        )
+        snapshot = get_watchlist_snapshot()
+        return "## Moomoo 自选股同步完成\n\n" + format_watchlist_markdown(snapshot, "ALL")
+    if act != "list":
+        return "未知 action，仅支持 `list` 或 `sync`。"
+    snapshot = get_watchlist_snapshot(group=group.strip() or None)
+    return format_watchlist_markdown(snapshot, group.strip() or None)
 
 
 def _wrap_bearer_auth(app, token: str):

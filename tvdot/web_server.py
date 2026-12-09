@@ -73,11 +73,23 @@ from tvdot.market_data import (
     get_data_source_settings,
     get_fundamentals,
 )
+from tvdot.moomoo_sync import (
+    detect_moomoo_sdks,
+    fetch_moomoo_watchlist,
+    get_moomoo_settings,
+    test_moomoo_connection,
+)
 from tvdot.screener import (
     STRATEGIES as SCREEN_STRATEGIES,
     format_screen_markdown,
     safe_eval_expr,
     screen_us_stocks,
+)
+from tvdot.watchlist import (
+    get_watchlist_snapshot,
+    import_manual_watchlist,
+    save_synced_watchlist,
+    set_active_group,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +99,7 @@ ALERTS_PATH = PROJECT_ROOT / "alerts.json"
 STATE_PATH = PROJECT_ROOT / "alert_state.json"
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 CHAT_SESSIONS_PATH = OUTPUTS_DIR / "copilot_sessions.json"
+WATCHLIST_PATH = OUTPUTS_DIR / "watchlists.json"
 _ENV_UPDATE_LOCK = Lock()
 
 if ENV_PATH.exists():
@@ -110,7 +123,8 @@ TICKER_STOPWORDS = {
     "FROM", "WHAT", "HOW", "WHY", "BUY", "SELL", "HOLD", "LONG", "SHORT",
     "ALL", "ANY", "NEW", "TOP", "LOW", "HIGH", "DAY", "WEEK", "OPEN", "CLOSE",
     "MFI", "WILLR", "SUPERTREND", "ICHIMOKU", "DONCHIAN", "PIVOT", "PNG", "HTML",
-    "VOL", "RATIO", "SCORE", "MAG7", "SEMIS", "ETFS",
+    "VOL", "RATIO", "SCORE", "MAG7", "SEMIS", "ETFS", "MOOMOO", "OPEND",
+    "WATCHLIST", "CSV",
 }
 
 _SCHEDULER_STATE: dict[str, Any] = {
@@ -684,7 +698,11 @@ async def api_screen(
 
     if strategy not in SCREEN_STRATEGIES:
         raise HTTPException(status_code=400, detail=f"未知选股策略: {strategy}")
-    if not symbols.strip() and universe not in UNIVERSES:
+    raw_universe = universe.strip()
+    is_watchlist = raw_universe.lower() == "watchlist" or raw_universe.lower().startswith(
+        "watchlist:"
+    )
+    if not symbols.strip() and not is_watchlist and universe not in UNIVERSES:
         raise HTTPException(status_code=400, detail=f"未知股票池: {universe}")
 
     try:
@@ -700,6 +718,8 @@ async def api_screen(
             source="yfinance",
         )
         return JSONResponse(content=sanitize_records([payload])[0])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"选股扫描失败: {exc}")
 
@@ -1110,6 +1130,152 @@ async def api_data_source_test(payload: DataSourceTestRequest | None = None):
         return {"ok": False, "error": str(exc)}
 
 
+class MoomooConfigUpdate(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 11111
+    sdk: str = "moomoo"
+    groups: str = ""
+    us_only: bool = True
+    equities_only: bool = True
+
+
+class MoomooTestRequest(BaseModel):
+    host: str | None = None
+    port: int | None = None
+    sdk: str | None = None
+
+
+class WatchlistSyncRequest(BaseModel):
+    groups: list[str] | None = None
+    us_only: bool | None = None
+    equities_only: bool | None = None
+    replace: bool = True
+
+
+class WatchlistImportRequest(BaseModel):
+    group_name: str = ""
+    text: str
+    replace: bool = False
+
+
+class WatchlistActiveGroupRequest(BaseModel):
+    group_name: str
+
+
+def _moomoo_config_payload() -> dict[str, Any]:
+    settings = get_moomoo_settings()
+    return {**settings, "sdk_installed": detect_moomoo_sdks()}
+
+
+@app.get("/api/moomoo/config")
+def api_moomoo_get():
+    return _moomoo_config_payload()
+
+
+@app.post("/api/moomoo/config")
+def api_moomoo_post(payload: MoomooConfigUpdate):
+    host = payload.host.strip() or "127.0.0.1"
+    if not 1 <= int(payload.port) <= 65535:
+        raise HTTPException(status_code=400, detail="OpenD 端口须为 1..65535 的整数。")
+    sdk = payload.sdk.strip().lower() or "moomoo"
+    if sdk not in {"moomoo", "auto", "futu"}:
+        raise HTTPException(status_code=400, detail="MOOMOO_SDK 仅支持 moomoo / auto / futu。")
+    groups = ",".join(
+        item.strip() for item in payload.groups.split(",") if item.strip()
+    )
+    _persist_env_updates(
+        {
+            "MOOMOO_HOST": host,
+            "MOOMOO_PORT": str(int(payload.port)),
+            "MOOMOO_SDK": sdk,
+            "MOOMOO_GROUPS": groups,
+            "MOOMOO_US_ONLY": str(bool(payload.us_only)).lower(),
+            "MOOMOO_EQUITIES_ONLY": str(bool(payload.equities_only)).lower(),
+        }
+    )
+    return _moomoo_config_payload()
+
+
+@app.post("/api/moomoo/test")
+async def api_moomoo_test(payload: MoomooTestRequest | None = None):
+    port = payload.port if payload else None
+    if port is not None and not 1 <= int(port) <= 65535:
+        raise HTTPException(status_code=400, detail="OpenD 端口须为 1..65535 的整数。")
+    sdk = payload.sdk if payload else None
+    if sdk is not None and sdk.strip().lower() not in {"moomoo", "auto", "futu"}:
+        raise HTTPException(status_code=400, detail="MOOMOO_SDK 仅支持 moomoo / auto / futu。")
+    return await asyncio.to_thread(
+        test_moomoo_connection,
+        host=payload.host if payload else None,
+        port=port,
+        sdk=sdk,
+    )
+
+
+@app.get("/api/watchlist")
+async def api_watchlist_get(group: str | None = Query(None)):
+    return await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH, group)
+
+
+@app.post("/api/watchlist/sync")
+async def api_watchlist_sync(payload: WatchlistSyncRequest | None = None):
+    req = payload or WatchlistSyncRequest()
+    settings = get_moomoo_settings()
+    groups = req.groups if req.groups else settings["groups"]
+    us_only = req.us_only if req.us_only is not None else settings["us_only"]
+    equities_only = (
+        req.equities_only if req.equities_only is not None else settings["equities_only"]
+    )
+    try:
+        fetched = await asyncio.to_thread(
+            fetch_moomoo_watchlist,
+            groups=groups,
+            us_only=us_only,
+            equities_only=equities_only,
+        )
+    except (ConnectionError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    saved = await asyncio.to_thread(
+        save_synced_watchlist,
+        fetched["groups"],
+        sync_meta={
+            "source": fetched.get("source", ""),
+            "host": fetched.get("host", ""),
+            "port": fetched.get("port", 0),
+            "synced_at_utc": fetched.get("synced_at_utc", ""),
+            "skipped": fetched.get("skipped", {}),
+            "warnings": fetched.get("warnings", []),
+        },
+        replace=req.replace,
+        store_path=WATCHLIST_PATH,
+    )
+    snapshot = await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
+    return {"snapshot": snapshot, "sync": saved["last_sync"]}
+
+
+@app.post("/api/watchlist/import")
+async def api_watchlist_import(payload: WatchlistImportRequest):
+    if not payload.text.strip():
+        raise HTTPException(status_code=400, detail="请粘贴至少一个股票代码或 CSV 内容。")
+    await asyncio.to_thread(
+        import_manual_watchlist,
+        payload.group_name,
+        payload.text,
+        replace=payload.replace,
+        store_path=WATCHLIST_PATH,
+    )
+    return await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
+
+
+@app.post("/api/watchlist/active-group")
+async def api_watchlist_active_group(payload: WatchlistActiveGroupRequest):
+    try:
+        await asyncio.to_thread(set_active_group, payload.group_name, WATCHLIST_PATH)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
+
+
 class AgentChatRequest(BaseModel):
     message: str
     history: list[dict[str, str]] = []
@@ -1163,18 +1329,24 @@ def _extract_tickers(text: str, active_symbol: str) -> list[str]:
 
 def _detect_screen_intent(text: str) -> tuple[bool, str, str]:
     low = text.lower()
-    if not any(k in low for k in ("选股", "扫描", "筛选", "screen", "squeeze", "收口", "超卖", "金叉", "突破")):
+    watchlist_hit = any(k in low for k in ("自选", "自选股", "moomoo", "watchlist"))
+    screen_hit = any(
+        k in low
+        for k in ("选股", "扫描", "筛选", "screen", "squeeze", "收口", "超卖", "金叉", "突破")
+    )
+    if not watchlist_hit and not screen_hit:
         return False, "us_top50", "all"
 
-    universe = "us_top50"
-    if "mag7" in low or "七巨头" in text:
-        universe = "mag7"
-    elif "semis" in low or "半导体" in text or "芯片" in text:
-        universe = "semis"
-    elif "etf" in low:
-        universe = "etfs"
+    universe = "watchlist" if watchlist_hit else "us_top50"
+    if not watchlist_hit:
+        if "mag7" in low or "七巨头" in text:
+            universe = "mag7"
+        elif "semis" in low or "半导体" in text or "芯片" in text:
+            universe = "semis"
+        elif "etf" in low:
+            universe = "etfs"
 
-    strategy = "bullish_trend"
+    strategy = "all" if watchlist_hit else "bullish_trend"
     if "squeeze" in low or "收口" in text:
         strategy = "bb_squeeze"
     elif "超卖" in text or "oversold" in low or "反弹" in text:
@@ -1445,15 +1617,36 @@ async def api_agent_chat(req: AgentChatRequest):
             # 3. Screener intent
             want_screen, universe, scr_strategy = _detect_screen_intent(user_msg)
             if want_screen:
-                yield step_sse(f"执行选股扫描 ({universe} / {scr_strategy})...")
-                scr_res = await asyncio.to_thread(
-                    screen_us_stocks,
-                    universe=universe,
-                    strategy=scr_strategy,
-                    top=15,
-                )
-                tool_sections.append(f"### 选股扫描结果\n{json.dumps(sanitize_records([scr_res])[0], ensure_ascii=False)}")
-                deterministic_parts.append(format_screen_markdown(scr_res))
+                empty_watchlist = False
+                if universe == "watchlist":
+                    snapshot = await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
+                    if not snapshot.get("all_symbols"):
+                        empty_watchlist = True
+                        yield step_sse("本地自选股列表为空，请先同步 Moomoo 自选股或手动导入代码。")
+                        guidance = (
+                            "> **Moomoo 自选股为空**：请先在底部「自选股」Tab 点击「↻ 同步 Moomoo」，"
+                            "或在手动导入区粘贴股票代码后再试。"
+                        )
+                        tool_sections.append(f"### 自选股扫描\n{guidance}")
+                        deterministic_parts.append(guidance)
+
+                if not empty_watchlist:
+                    yield step_sse(f"执行选股扫描 ({universe} / {scr_strategy})...")
+                    try:
+                        scr_res = await asyncio.to_thread(
+                            screen_us_stocks,
+                            universe=universe,
+                            strategy=scr_strategy,
+                            top=15,
+                        )
+                    except ValueError as exc:
+                        yield step_sse(f"选股扫描未执行: {exc}")
+                        guidance = f"> **选股扫描未执行**：{exc}"
+                        tool_sections.append(f"### 选股扫描\n{guidance}")
+                        deterministic_parts.append(guidance)
+                    else:
+                        tool_sections.append(f"### 选股扫描结果\n{json.dumps(sanitize_records([scr_res])[0], ensure_ascii=False)}")
+                        deterministic_parts.append(format_screen_markdown(scr_res))
 
             # 4. Backtest intent
             want_bt, bt_strategy = _detect_backtest_intent(user_msg)

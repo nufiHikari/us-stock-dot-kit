@@ -30,6 +30,12 @@ mcp = [
 tv = [
     "tvscreener>=0.1.0",
 ]
+moomoo = [
+    "moomoo-api>=8.0.0",
+]
+futu = [
+    "futu-api>=8.0.0",
+]
 
 [project.scripts]
 tvdot = "tvdot.cli:main"

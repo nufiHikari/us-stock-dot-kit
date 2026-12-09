@@ -36,6 +36,32 @@ tvdot --help
 - `tvdot alert`：管理并检查 `alerts.json` 定时预警规则
 - `tvdot backtest`：运行策略回测与参数寻优
 - `tvdot analyze`：生成周线/日线/小时线多周期共振简报
+- `tvdot watchlist groups|sync|list|import`：同步 / 查看 / 手动导入 Moomoo 自选股
 - `python -m tvdot.mcp_server`：部署为远程 HTTPS MCP 服务接入 ChatGPT Custom Connector
+
+### Moomoo 自选股同步（可选、单向只读）
+
+Moomoo 自选股通过本机或局域网运行的 **Moomoo OpenD**（默认 `127.0.0.1:11111`）拉取，仅做单向只读同步，不会修改原账户自选列表。未安装 OpenD / SDK 时，Web 工作台、CLI、MCP 与本地缓存仍可正常使用，并可手动粘贴代码或导入 CSV。
+
+```bash
+# 1. 安装可选 SDK（未安装也不影响其他功能）
+pip install "moomoo-api>=8.0.0"
+# 或在 pyproject 项目中：pip install -e ".[moomoo]"
+
+# 2. 启动 Moomoo OpenD 后同步与查看
+tvdot watchlist groups
+tvdot watchlist sync --json
+tvdot watchlist list
+tvdot watchlist import --group "手动自选" --symbols "NVDA,US.BRK.B,SPY"
+
+# 3. 选股器直接使用本地自选股
+tvdot screen --universe watchlist
+tvdot screen --universe "watchlist:美股核心"
+```
+
+配置项（写入 `.env`，也可在 Web「设置 → Moomoo OpenD」中修改）：
+`MOOMOO_HOST`（默认 `127.0.0.1`）、`MOOMOO_PORT`（默认 `11111`）、`MOOMOO_SDK`（`moomoo|auto|futu`）、`MOOMOO_GROUPS`（逗号分隔分组名，留空=全部）、`MOOMOO_US_ONLY`（默认 `true`）、`MOOMOO_EQUITIES_ONLY`（默认 `true`，仅保留正股与 ETF）。
+
+同步结果写入 `outputs/watchlists.json`，Web 顶栏快切、底部「自选股」Dock、选股池 `watchlist` / `watchlist:<分组>`、AI Copilot 自选股意图与 MCP `us_stock_watchlist` 工具均读取该本地缓存。
 
 更多关于 ChatGPT Dot 的配置说明请见 [`DOT_SETUP_PROMPT.md`](./DOT_SETUP_PROMPT.md) 与 [`SKILL.md`](./SKILL.md)。
