@@ -23,7 +23,10 @@ from tvdot.chart import render_lightweight_html, render_plotly_html, render_png_
 from tvdot.indicators import compute_indicators, compute_signal_summary, sanitize_records
 from tvdot.market_data import UNIVERSES, fetch_ohlcv
 from tvdot.moomoo_sync import fetch_moomoo_watchlist, get_moomoo_settings, test_moomoo_connection
+from tvdot.news import fetch_news, format_news_markdown
 from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
+from tvdot.sentiment import build_sentiment_index
+from tvdot.social import fetch_social, format_social_markdown
 
 
 def _cmd_chart(args: argparse.Namespace) -> int:
@@ -220,6 +223,143 @@ def _cmd_watchlist(args: argparse.Namespace) -> int:
     return 1
 
 
+def _source_list(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _summarize_news_result(result: dict) -> None:
+    from tvdot.news_llm import get_news_llm_settings, summarize_news
+    from tvdot.web_server import _is_llm_ready, _llm_complete_text, _news_llm_cfg
+
+    cfg = _news_llm_cfg()
+    if not _is_llm_ready(cfg):
+        print("提示：未配置可用的大模型，已跳过中文摘要。", file=sys.stderr)
+        return
+    import asyncio
+
+    summary = asyncio.run(
+        summarize_news(
+            result.get("items") or [],
+            lambda system_prompt, messages: _llm_complete_text(cfg, system_prompt, messages),
+            model_key=f"{cfg['provider']}:{cfg['model']}",
+            max_items=get_news_llm_settings()["max_items"],
+            cache_path=Path("outputs") / "news_llm_cache.json",
+        )
+    )
+    if summary.get("error"):
+        print(f"中文摘要失败: {summary['error']}", file=sys.stderr)
+    else:
+        print(
+            f"中文摘要：更新 {summary.get('updated', 0)} 条，缓存 {summary.get('cached', 0)} 条。",
+            file=sys.stderr,
+        )
+
+
+def _cmd_news(args: argparse.Namespace) -> int:
+    if args.watchlist is not None:
+        group = args.watchlist.strip() or None
+        snapshot = watchlist_store.get_watchlist_snapshot(group=group)
+        symbols = (snapshot.get("active_symbols") or snapshot.get("all_symbols") or [])[:20]
+        if not symbols:
+            print("本地自选股列表为空，请先同步或导入自选股。", file=sys.stderr)
+            return 1
+        import time
+
+        payload: dict[str, object] = {}
+        for index, symbol in enumerate(symbols):
+            if index:
+                time.sleep(0.5)
+            try:
+                result = fetch_news(
+                    symbol,
+                    args.days,
+                    args.limit,
+                    _source_list(args.sources),
+                    refresh=args.refresh,
+                    with_sentiment=True,
+                )
+            except Exception as exc:
+                payload[symbol] = {"error": str(exc)}
+                if not args.json:
+                    print(f"## {symbol}\n- 拉取失败: {exc}")
+                continue
+            payload[symbol] = result
+            if not args.json:
+                print(f"## {symbol}")
+                items = (result.get("items") or [])[:3]
+                if not items:
+                    print("- 暂无新闻")
+                for item in items:
+                    title = item.get("zh_headline") or item.get("headline") or ""
+                    print(f"- {title} ({item.get('source') or '-'})")
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    if not args.symbol:
+        print("请提供股票代码，或使用 --watchlist [GROUP]。", file=sys.stderr)
+        return 2
+    symbol = args.symbol.strip().upper()
+    result = fetch_news(
+        symbol,
+        args.days,
+        args.limit,
+        _source_list(args.sources),
+        refresh=args.refresh,
+        with_sentiment=True,
+    )
+    if args.zh:
+        _summarize_news_result(result)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_news_markdown(result))
+    return 0
+
+
+def _cmd_social(args: argparse.Namespace) -> int:
+    symbol = args.symbol.strip().upper()
+    result = fetch_social(symbol, refresh=args.refresh)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(format_social_markdown(result))
+    return 0
+
+
+def _cmd_sentiment(args: argparse.Namespace) -> int:
+    symbol = args.symbol.strip().upper()
+    news_result = fetch_news(symbol, with_sentiment=True)
+    social_result = fetch_social(symbol)
+    index = build_sentiment_index(
+        news_result.get("items") or [],
+        social_result.get("posts") or [],
+        social_result.get("metrics"),
+    )
+    payload = {"symbol": symbol, "sentiment_index": index}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+    value = index.get("value")
+    display = f"{value} / 100（{index.get('label')}）" if value is not None else "样本不足"
+    print(f"## {symbol} 情绪指数（参考）")
+    print(f"- 综合：{display}")
+    news_block = index.get("news") or {}
+    social_block = index.get("social") or {}
+    print(
+        f"- 新闻子指数：{news_block.get('value') if news_block.get('value') is not None else '样本不足'}"
+        f"（样本 {news_block.get('count', 0)}）"
+    )
+    print(
+        f"- 社交子指数：{social_block.get('value') if social_block.get('value') is not None else '样本不足'}"
+        f"（样本 {social_block.get('count', 0)}）"
+    )
+    print(f"> {index.get('disclaimer')}")
+    return 0
+
+
 def _cmd_alert(args: argparse.Namespace) -> int:
     sub = args.alert_cmd
     if sub == "init":
@@ -411,6 +551,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl_import.add_argument("--replace", action="store_true", help="Replace the target group")
     p_wl_import.add_argument("--json", action="store_true")
     p_wl_import.set_defaults(func=_cmd_watchlist)
+
+    # news
+    p_news = sub.add_parser("news", help="Aggregate Yahoo/Alpaca/Finnhub/Google/SEC news for a US stock")
+    p_news.add_argument("symbol", nargs="?", help="US ticker symbol (e.g. NVDA)")
+    p_news.add_argument("--days", type=int, default=None, help="Lookback days (default: NEWS_DEFAULT_DAYS, max 30)")
+    p_news.add_argument("--limit", type=int, default=None, help="Max merged items (default: NEWS_DEFAULT_LIMIT)")
+    p_news.add_argument("--sources", default=None, help="Comma-separated sources: yahoo,alpaca,finnhub,google,sec")
+    p_news.add_argument("--refresh", action="store_true", help="Bypass cache")
+    p_news.add_argument("--zh", action="store_true", help="Generate Chinese summaries with the configured LLM")
+    p_news.add_argument("--watchlist", nargs="?", const="", default=None, metavar="GROUP", help="Fetch top 3 headlines for up to 20 watchlist symbols")
+    p_news.add_argument("--json", action="store_true")
+    p_news.set_defaults(func=_cmd_news)
+
+    # social
+    p_social = sub.add_parser("social", help="Fetch Reddit social sentiment for a US stock")
+    p_social.add_argument("symbol")
+    p_social.add_argument("--refresh", action="store_true")
+    p_social.add_argument("--json", action="store_true")
+    p_social.set_defaults(func=_cmd_social)
+
+    # sentiment
+    p_sent = sub.add_parser("sentiment", help="Build the independent news + social sentiment index")
+    p_sent.add_argument("symbol")
+    p_sent.add_argument("--json", action="store_true")
+    p_sent.set_defaults(func=_cmd_sentiment)
 
     # alert
     p_al = sub.add_parser("alert", help="Manage and evaluate scheduled US stock alert rules")

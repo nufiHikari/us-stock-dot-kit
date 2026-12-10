@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
@@ -66,12 +67,32 @@ from tvdot.local_agents import (
 from tvdot.market_data import (
     INTRADAY_INTERVALS,
     UNIVERSES,
+    _cache_get,
     _fetch_alpaca_ohlcv,
     clear_ohlcv_cache,
     fetch_ohlcv,
     fetch_ohlcv_with_meta,
     get_data_source_settings,
     get_fundamentals,
+)
+from tvdot.news import (
+    NEWS_PROVIDERS,
+    fetch_news,
+    format_news_markdown,
+    get_news_settings,
+    test_news_provider,
+)
+from tvdot.news_llm import (
+    apply_cached_summaries,
+    get_news_llm_settings,
+    summarize_news,
+)
+from tvdot.sentiment import build_sentiment_index
+from tvdot.social import (
+    fetch_social,
+    format_social_markdown,
+    get_social_settings,
+    test_social_provider,
 )
 from tvdot.moomoo_opend import (
     format_opend_status_markdown,
@@ -1240,6 +1261,56 @@ def _format_model_badge(cfg: dict[str, Any]) -> str:
     return f"{provider} · {model}"
 
 
+def _news_llm_cfg() -> dict[str, Any]:
+    override_provider = os.getenv("NEWS_LLM_PROVIDER", "").strip().lower()
+    if not override_provider:
+        return _llm_settings()
+    llm_provider = os.getenv("LLM_PROVIDER", "openai").strip().lower() or "openai"
+    same_provider = override_provider == llm_provider
+    api_key = os.getenv("NEWS_LLM_API_KEY", "").strip() or (
+        os.getenv("LLM_API_KEY", "").strip() if same_provider else ""
+    )
+    base_url = os.getenv("NEWS_LLM_BASE_URL", "").strip() or (
+        os.getenv("LLM_BASE_URL", "").strip() if same_provider else ""
+    )
+    model = os.getenv("NEWS_LLM_MODEL", "").strip() or (
+        os.getenv("LLM_MODEL", "").strip() if same_provider else ""
+    )
+    return _resolve_llm_settings(
+        provider=override_provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        cli_path=os.getenv("LLM_CLI_PATH", "").strip(),
+        effort="low",
+        attach_chart=False,
+    )
+
+
+async def _llm_complete_text(
+    cfg: dict[str, Any], system_prompt: str, messages: list[dict[str, str]]
+) -> str:
+    provider = cfg["provider"]
+    async with asyncio.timeout(120):
+        if provider in LOCAL_AGENT_PROVIDERS:
+            prompt = build_agent_prompt(system_prompt, messages)
+            args = (cfg["resolved_cli_path"], prompt)
+            options = {"cwd": PROJECT_ROOT, "model": cfg["model"], "effort": cfg["effort"]}
+            if provider == "codex":
+                stream = stream_codex(*args, **options)
+            else:
+                stream = stream_antigravity(*args, **options)
+        elif provider == "anthropic":
+            stream = _stream_anthropic_compat(cfg, system_prompt, messages)
+        else:
+            stream = _stream_openai_compat(cfg, system_prompt, messages)
+        chunks: list[str] = []
+        async with aclosing(stream):
+            async for chunk in stream:
+                chunks.append(chunk)
+    return "".join(chunks)
+
+
 def _persist_env_updates(updates: dict[str, str]) -> None:
     entries = {}
     for key, value in updates.items():
@@ -1983,6 +2054,382 @@ async def api_watchlist_active_group(payload: WatchlistActiveGroupRequest):
     return await asyncio.to_thread(get_watchlist_snapshot, WATCHLIST_PATH)
 
 
+_NEWS_SYMBOL_RE = re.compile(r"^[A-Za-z0-9.\-^=]{1,15}$")
+_NEWS_SUMMARY_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _validate_news_symbol(symbol: str) -> str:
+    text = str(symbol or "").strip().upper()
+    if not _NEWS_SYMBOL_RE.match(text):
+        raise HTTPException(422, "非法股票代码。")
+    return text
+
+
+def _news_clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(lo, min(hi, parsed))
+
+
+class NewsConfigUpdate(BaseModel):
+    news_sources: str | None = None
+    news_default_days: int | None = None
+    news_default_limit: int | None = None
+    news_cache_ttl_seconds: int | None = None
+    news_google_zh: bool | None = None
+    finnhub_api_key: str | None = None
+    sec_user_agent: str | None = None
+    social_sources: str | None = None
+    reddit_client_id: str | None = None
+    reddit_client_secret: str | None = None
+    reddit_user_agent: str | None = None
+    reddit_subreddits: str | None = None
+    social_min_score: int | None = None
+    social_cache_ttl_seconds: int | None = None
+    news_sentiment_engine: str | None = None
+    news_llm_summary: bool | None = None
+    news_llm_provider: str | None = None
+    news_llm_model: str | None = None
+    news_llm_api_key: str | None = None
+    news_llm_base_url: str | None = None
+    news_llm_max_items: int | None = None
+
+
+class NewsSummarizeRequest(BaseModel):
+    symbol: str
+    days: int | None = None
+    ids: list[str] | None = None
+
+
+class NewsTestRequest(BaseModel):
+    provider: str
+    symbol: str = "AAPL"
+
+
+def _news_config_payload() -> dict[str, Any]:
+    news = get_news_settings()
+    social = get_social_settings()
+    llm = get_news_llm_settings()
+    llm_cfg = _news_llm_cfg()
+    return {
+        "news": {
+            "sources": news["sources"],
+            "default_days": news["default_days"],
+            "default_limit": news["default_limit"],
+            "cache_ttl_seconds": news["cache_ttl_seconds"],
+            "google_zh": news["google_zh"],
+            "finnhub_api_key": _mask_key(news["finnhub_api_key"]),
+            "sec_user_agent": news["sec_user_agent"],
+            "sec_user_agent_custom": news["sec_user_agent_custom"],
+            "sentiment_engine": news["sentiment_engine"],
+            "llm_summary": news["llm_summary"],
+        },
+        "social": {
+            "sources": social["sources"],
+            "reddit_client_id": _mask_key(social["client_id"]),
+            "reddit_client_secret": _mask_key(social["client_secret"]),
+            "reddit_user_agent": social["user_agent"],
+            "subreddits": social["subreddits"],
+            "min_score": social["min_score"],
+            "cache_ttl_seconds": social["cache_ttl_seconds"],
+            "reddit_configured": social["reddit_configured"],
+        },
+        "llm": {
+            "summary_enabled": llm["summary_enabled"],
+            "sentiment_engine": llm["sentiment_engine"],
+            "provider": llm["provider"],
+            "model": llm["model"],
+            "api_key": _mask_key(llm["api_key"]),
+            "base_url": llm["base_url"],
+            "max_items": llm["max_items"],
+            "ready": _is_llm_ready(llm_cfg),
+            "display_label": _format_model_badge(llm_cfg),
+        },
+        "providers": {
+            "yahoo": {"configured": True},
+            "alpaca": {"configured": bool(news["alpaca_api_key"] and news["alpaca_api_secret"])},
+            "finnhub": {"configured": bool(news["finnhub_api_key"])},
+            "google": {"configured": True},
+            "sec": {"configured": True, "user_agent_custom": news["sec_user_agent_custom"]},
+            "reddit": {"configured": social["reddit_configured"]},
+        },
+    }
+
+
+def _news_config_updates(payload: NewsConfigUpdate) -> dict[str, str]:
+    updates: dict[str, str] = {}
+
+    def set_key(value: str | None, name: str) -> None:
+        if value is None:
+            return
+        text = value.strip()
+        if not text:
+            return
+        updates[name] = "" if text == "__clear__" else text
+
+    if payload.news_sources is not None:
+        chosen = [
+            name.strip().lower()
+            for name in payload.news_sources.split(",")
+            if name.strip().lower() in NEWS_PROVIDERS
+        ]
+        updates["NEWS_SOURCES"] = ",".join(chosen) or ",".join(NEWS_PROVIDERS)
+    if payload.news_default_days is not None:
+        updates["NEWS_DEFAULT_DAYS"] = str(_news_clamp_int(payload.news_default_days, 7, 1, 30))
+    if payload.news_default_limit is not None:
+        updates["NEWS_DEFAULT_LIMIT"] = str(_news_clamp_int(payload.news_default_limit, 30, 1, 100))
+    if payload.news_cache_ttl_seconds is not None:
+        updates["NEWS_CACHE_TTL_SECONDS"] = str(_news_clamp_int(payload.news_cache_ttl_seconds, 300, 60, 3600))
+    if payload.news_google_zh is not None:
+        updates["NEWS_GOOGLE_ZH"] = str(payload.news_google_zh).lower()
+    set_key(payload.finnhub_api_key, "FINNHUB_API_KEY")
+    if payload.sec_user_agent is not None:
+        updates["SEC_USER_AGENT"] = payload.sec_user_agent.strip()
+    if payload.social_sources is not None:
+        raw = payload.social_sources.strip().lower()
+        if raw == "off":
+            updates["SOCIAL_SOURCES"] = "off"
+        else:
+            chosen = [
+                name.strip().lower()
+                for name in raw.split(",")
+                if name.strip().lower() in {"reddit", "x", "xai", "stocktwits"}
+            ]
+            updates["SOCIAL_SOURCES"] = ",".join(chosen) or "reddit"
+    set_key(payload.reddit_client_id, "REDDIT_CLIENT_ID")
+    set_key(payload.reddit_client_secret, "REDDIT_CLIENT_SECRET")
+    if payload.reddit_user_agent is not None:
+        updates["REDDIT_USER_AGENT"] = payload.reddit_user_agent.strip()
+    if payload.reddit_subreddits is not None:
+        updates["REDDIT_SUBREDDITS"] = payload.reddit_subreddits.strip()
+    if payload.social_min_score is not None:
+        updates["SOCIAL_MIN_SCORE"] = str(_news_clamp_int(payload.social_min_score, 2, 0, 100000))
+    if payload.social_cache_ttl_seconds is not None:
+        updates["SOCIAL_CACHE_TTL_SECONDS"] = str(
+            _news_clamp_int(payload.social_cache_ttl_seconds, 900, 300, 3600)
+        )
+    if payload.news_sentiment_engine is not None:
+        engine = payload.news_sentiment_engine.strip().lower()
+        updates["NEWS_SENTIMENT_ENGINE"] = engine if engine in {"lexicon", "llm"} else "lexicon"
+    if payload.news_llm_summary is not None:
+        updates["NEWS_LLM_SUMMARY"] = str(payload.news_llm_summary).lower()
+    if payload.news_llm_provider is not None:
+        updates["NEWS_LLM_PROVIDER"] = payload.news_llm_provider.strip().lower()
+    if payload.news_llm_model is not None:
+        updates["NEWS_LLM_MODEL"] = payload.news_llm_model.strip()
+    set_key(payload.news_llm_api_key, "NEWS_LLM_API_KEY")
+    if payload.news_llm_base_url is not None:
+        updates["NEWS_LLM_BASE_URL"] = payload.news_llm_base_url.strip()
+    if payload.news_llm_max_items is not None:
+        updates["NEWS_LLM_MAX_ITEMS"] = str(_news_clamp_int(payload.news_llm_max_items, 20, 1, 100))
+    return updates
+
+
+def _news_model_key(cfg: dict[str, Any]) -> str:
+    return f"{cfg['provider']}:{cfg['model']}"
+
+
+def _schedule_news_summary(symbol: str, items: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
+    existing = _NEWS_SUMMARY_TASKS.get(symbol)
+    if existing is not None and not existing.done():
+        return
+    snapshot = [dict(item) for item in items]
+    max_items = get_news_llm_settings()["max_items"]
+
+    async def runner() -> None:
+        try:
+            await summarize_news(
+                snapshot,
+                lambda system_prompt, messages: _llm_complete_text(cfg, system_prompt, messages),
+                model_key=_news_model_key(cfg),
+                max_items=max_items,
+                cache_path=OUTPUTS_DIR / "news_llm_cache.json",
+            )
+        except Exception:
+            pass
+        finally:
+            _NEWS_SUMMARY_TASKS.pop(symbol, None)
+
+    _NEWS_SUMMARY_TASKS[symbol] = asyncio.create_task(runner())
+
+
+@app.get("/api/news")
+async def api_news(
+    symbol: str = Query(...),
+    days: int | None = Query(None, ge=1, le=30),
+    limit: int | None = Query(None, ge=1, le=100),
+    sources: str | None = Query(None),
+    refresh: bool = Query(False),
+):
+    clean_symbol = _validate_news_symbol(symbol)
+    source_list = [name.strip() for name in sources.split(",") if name.strip()] if sources else None
+    result = await asyncio.to_thread(
+        fetch_news, clean_symbol, days, limit, source_list, refresh=refresh, with_sentiment=True
+    )
+    news_settings = get_news_settings()
+    cfg = _news_llm_cfg()
+    if news_settings["llm_summary"] and _is_llm_ready(cfg):
+        await asyncio.to_thread(
+            apply_cached_summaries,
+            result["items"],
+            model_key=_news_model_key(cfg),
+            cache_path=OUTPUTS_DIR / "news_llm_cache.json",
+        )
+        _schedule_news_summary(clean_symbol, result["items"], cfg)
+    return result
+
+
+@app.post("/api/news/summarize")
+async def api_news_summarize(payload: NewsSummarizeRequest):
+    clean_symbol = _validate_news_symbol(payload.symbol)
+    cfg = _news_llm_cfg()
+    if not _is_llm_ready(cfg):
+        return {
+            "ok": False,
+            "error": "未配置可用的大模型",
+            "updated": 0,
+            "cached": 0,
+            "failed": 0,
+            "items": [],
+            "model": _format_model_badge(cfg),
+        }
+    try:
+        result = await asyncio.to_thread(
+            fetch_news, clean_symbol, payload.days, 100, None, refresh=False, with_sentiment=True
+        )
+        items = result["items"]
+        if payload.ids:
+            wanted = set(payload.ids)
+            items = [item for item in items if item.get("id") in wanted]
+        summary = await summarize_news(
+            items,
+            lambda system_prompt, messages: _llm_complete_text(cfg, system_prompt, messages),
+            model_key=_news_model_key(cfg),
+            max_items=get_news_llm_settings()["max_items"],
+            cache_path=OUTPUTS_DIR / "news_llm_cache.json",
+        )
+        return {
+            "ok": True,
+            "symbol": clean_symbol,
+            "model": _format_model_badge(cfg),
+            "items": items,
+            **summary,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc) or type(exc).__name__,
+            "updated": 0,
+            "cached": 0,
+            "failed": 0,
+            "items": [],
+            "model": _format_model_badge(cfg),
+        }
+
+
+@app.get("/api/social")
+async def api_social(symbol: str = Query(...), refresh: bool = Query(False)):
+    clean_symbol = _validate_news_symbol(symbol)
+    return await asyncio.to_thread(fetch_social, clean_symbol, refresh=refresh, limit=50)
+
+
+@app.get("/api/sentiment")
+async def api_sentiment(symbol: str = Query(...), refresh: bool = Query(False)):
+    clean_symbol = _validate_news_symbol(symbol)
+    news_items: list[dict[str, Any]] = []
+    social_posts: list[dict[str, Any]] = []
+    social_metrics: dict[str, Any] | None = None
+    try:
+        news_result = await asyncio.to_thread(
+            fetch_news, clean_symbol, None, None, None, refresh=refresh, with_sentiment=True
+        )
+        news_items = news_result.get("items") or []
+    except Exception:
+        news_items = []
+    try:
+        social_result = await asyncio.to_thread(fetch_social, clean_symbol, refresh=refresh, limit=50)
+        social_posts = social_result.get("posts") or []
+        social_metrics = social_result.get("metrics")
+    except Exception:
+        social_posts = []
+        social_metrics = None
+    index = build_sentiment_index(
+        news_items,
+        social_posts,
+        social_metrics,
+        engine=get_news_settings()["sentiment_engine"],
+    )
+    return {"symbol": clean_symbol, "sentiment_index": index}
+
+
+@app.get("/api/news/config")
+def api_news_config_get():
+    return _news_config_payload()
+
+
+@app.post("/api/news/config")
+def api_news_config_post(payload: NewsConfigUpdate):
+    updates = _news_config_updates(payload)
+    if updates:
+        _persist_env_updates(updates)
+    return _news_config_payload()
+
+
+@app.post("/api/news/test")
+async def api_news_test(payload: NewsTestRequest):
+    provider = payload.provider.strip().lower()
+    symbol = _validate_news_symbol(payload.symbol or "AAPL")
+    if provider in NEWS_PROVIDERS:
+        return await asyncio.to_thread(test_news_provider, provider, symbol)
+    if provider == "reddit":
+        return await asyncio.to_thread(test_social_provider, "reddit")
+    if provider == "llm":
+        cfg = _news_llm_cfg()
+        if not _is_llm_ready(cfg):
+            return {"ok": False, "message": "未配置可用的大模型", "count": 0}
+        item = {
+            "id": "test:llm-probe",
+            "kind": "news",
+            "symbol": symbol,
+            "related": [],
+            "headline": "NVIDIA beats earnings estimates",
+            "summary": "The company reported stronger revenue and raised guidance.",
+            "url": "https://example.com/probe",
+            "source": "Probe",
+            "provider": "probe",
+            "providers": ["probe"],
+            "published_at": _utc_now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "image": None,
+            "lang": "en",
+            "tags": [],
+            "sentiment": None,
+            "sentiment_label": None,
+            "zh_headline": None,
+            "zh_summary": None,
+            "llm_label": None,
+        }
+        probe_path = Path(tempfile.gettempdir()) / f"news_llm_probe_{os.getpid()}_{int(time.time() * 1000)}.json"
+        try:
+            result = await summarize_news(
+                [item],
+                lambda system_prompt, messages: _llm_complete_text(cfg, system_prompt, messages),
+                model_key=_news_model_key(cfg),
+                max_items=1,
+                cache_path=probe_path,
+            )
+        finally:
+            probe_path.unlink(missing_ok=True)
+        ok = result.get("failed") == 0 and bool(item.get("llm_label") or item.get("zh_headline"))
+        return {
+            "ok": ok,
+            "message": "摘要模型可用" if ok else (result.get("error") or "模型未返回有效结果"),
+            "count": 1 if ok else 0,
+        }
+    raise HTTPException(422, f"未知测试源: {provider}")
+
+
 class AgentChatRequest(BaseModel):
     message: str
     history: list[dict[str, str]] = []
@@ -2104,6 +2551,34 @@ def _detect_backtest_intent(text: str) -> tuple[bool, str]:
 def _detect_alert_intent(text: str) -> bool:
     low = text.lower()
     return any(k in low for k in ("预警", "提醒", "报警", "alert"))
+
+
+def _detect_news_intent(text: str) -> bool:
+    low = text.lower()
+    return any(
+        key in low
+        for key in (
+            "新闻", "消息", "资讯", "公告", "舆情", "情绪", "为什么涨", "为什么跌", "为啥涨", "为啥跌",
+            "发生了什么", "利好", "利空", "财报", "reddit", "news", "headline", "why up", "why down",
+            "sentiment",
+        )
+    )
+
+
+def _cached_news_items(symbol: str, max_items: int = 3) -> list[dict[str, Any]]:
+    try:
+        settings = get_news_settings()
+        source_key = tuple(sorted(settings["sources"]))
+        days_candidates = [settings["default_days"]]
+        if 3 not in days_candidates:
+            days_candidates.append(3)
+        for days in days_candidates:
+            cached = _cache_get(("news", "merged", symbol, days, source_key))
+            if isinstance(cached, dict) and cached.get("items"):
+                return list(cached["items"])[:max_items]
+    except Exception:
+        return []
+    return []
 
 
 def _detect_opend_intent(text: str) -> bool:
@@ -2406,7 +2881,84 @@ async def api_agent_chat(req: AgentChatRequest):
                 tool_sections.append(f"### 预警检查结果\n{json.dumps(sanitize_records([al_res])[0], ensure_ascii=False)}")
                 deterministic_parts.append(format_alerts_markdown(al_res))
 
-            # 6. Moomoo OpenD environment diagnosis
+            # 6. News, filings and Reddit social context
+            if _detect_news_intent(user_msg):
+                yield step_sse(f"拉取 {primary} 近 3 日新闻、公告与 Reddit 舆情...")
+                news_result: dict[str, Any] | None = None
+                social_result: dict[str, Any] | None = None
+                sentiment_index: dict[str, Any] | None = None
+                try:
+                    news_result = await asyncio.to_thread(fetch_news, primary, 3, 12)
+                except Exception as exc:
+                    yield step_sse(f"新闻拉取失败: {exc}")
+                try:
+                    social_result = await asyncio.to_thread(fetch_social, primary)
+                except Exception as exc:
+                    yield step_sse(f"社交舆情拉取失败: {exc}")
+                try:
+                    sentiment_index = await asyncio.to_thread(
+                        build_sentiment_index,
+                        (news_result or {}).get("items") or [],
+                        (social_result or {}).get("posts") or [],
+                        (social_result or {}).get("metrics"),
+                        engine=get_news_settings()["sentiment_engine"],
+                    )
+                except Exception as exc:
+                    yield step_sse(f"情绪指数计算失败: {exc}")
+                if news_result is not None:
+                    news_records = [
+                        {
+                            "published_at": item.get("published_at"),
+                            "source": item.get("source"),
+                            "headline": item.get("headline"),
+                            "zh_headline": item.get("zh_headline"),
+                            "summary": str(item.get("summary") or "")[:300],
+                            "tags": item.get("tags") or [],
+                            "sentiment_label": item.get("sentiment_label"),
+                            "url": item.get("url"),
+                        }
+                        for item in (news_result.get("items") or [])
+                    ]
+                    tool_sections.append(
+                        f"### {primary} 近期新闻与公告（3 日）\n"
+                        f"{json.dumps(news_records, ensure_ascii=False)}"
+                    )
+                if sentiment_index is not None or social_result is not None:
+                    top_posts = [
+                        {
+                            "title": post.get("title"),
+                            "likes": post.get("likes"),
+                            "comments": post.get("comments"),
+                            "community": post.get("community"),
+                        }
+                        for post in ((social_result or {}).get("posts") or [])[:5]
+                    ]
+                    context_payload = {
+                        "sentiment_index": sentiment_index,
+                        "social_metrics": (social_result or {}).get("metrics"),
+                        "top_posts": top_posts,
+                    }
+                    tool_sections.append(
+                        f"### {primary} 市场情绪参考（不计入技术评分）\n"
+                        f"{json.dumps(context_payload, ensure_ascii=False)}"
+                    )
+                deterministic_parts.append(
+                    format_news_markdown(
+                        news_result or {"symbol": primary, "items": []},
+                        social_result,
+                        sentiment_index,
+                    )
+                )
+            else:
+                cached_news = _cached_news_items(primary)
+                if cached_news:
+                    headlines = "\n".join(
+                        f"- {item.get('zh_headline') or item.get('headline')}"
+                        for item in cached_news
+                    )
+                    tool_sections.append(f"### {primary} 最新要闻（缓存）\n{headlines}")
+
+            # 7. Moomoo OpenD environment diagnosis
             if _detect_opend_intent(user_msg):
                 yield step_sse("检查 Moomoo OpenD 本机环境、进程与网关状态...")
                 try:
@@ -2450,7 +3002,8 @@ async def api_agent_chat(req: AgentChatRequest):
                     "回答请用中文、结构清晰（使用 Markdown 标题与表格），包含：\n"
                     "1. 多周期共振结论（周线/日线/小时线是否一致）；\n"
                     "2. 关键价位与风控参考（Pivot、20D 支撑阻力、1.5x/2.0x ATR 止损位）；\n"
-                    "3. 客观的看多/看空情景推演（仅作研究参考，不构成投资建议）。"
+                    "3. 客观的看多/看空情景推演（仅作研究参考，不构成投资建议）。\n"
+                    "若提供了新闻与市场情绪参考：引用新闻时注明来源和时间；情绪指数仅作为背景参考，不得用它修正或替代技术综合评分。"
                 )
                 llm_messages: list[dict[str, str]] = []
                 history_source = req.history

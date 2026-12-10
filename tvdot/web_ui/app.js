@@ -61,6 +61,14 @@
     wlLogExpanded: false,
     wlSyncPollTimer: null,
     wlSyncWaitingForBusy: false,
+    newsPayload: null,
+    socialPayload: null,
+    sentimentIndex: null,
+    newsSymbol: "",
+    newsSub: "news",
+    newsAbort: null,
+    newsConfig: null,
+    newsRefreshTimer: null,
   };
 
   const els = {
@@ -235,6 +243,43 @@
     mmsIncludeSystemGroups: document.getElementById("mms-include-system-groups"),
     mmsSelectCustomBtn: document.getElementById("mms-select-custom-btn"),
     mmsClearGroupsBtn: document.getElementById("mms-clear-groups-btn"),
+    newsCountBadge: document.getElementById("news-count-badge"),
+    newsSourceFilter: document.getElementById("news-source-filter"),
+    newsTagFilter: document.getElementById("news-tag-filter"),
+    newsRefreshBtn: document.getElementById("news-refresh-btn"),
+    newsZhBtn: document.getElementById("news-zh-btn"),
+    newsStatus: document.getElementById("news-status"),
+    newsSocialMetrics: document.getElementById("news-social-metrics"),
+    newsListWrap: document.getElementById("news-list-wrap"),
+    newsSourceStatus: document.getElementById("news-source-status"),
+    sentSummary: document.getElementById("sent-summary"),
+    sentBarNews: document.getElementById("sent-bar-news"),
+    sentBarSocial: document.getElementById("sent-bar-social"),
+    sentNewsVal: document.getElementById("sent-news-val"),
+    sentSocialVal: document.getElementById("sent-social-val"),
+    sentDisclaimer: document.getElementById("sent-disclaimer"),
+    newsBriefList: document.getElementById("news-brief-list"),
+    newsBriefMore: document.getElementById("news-brief-more"),
+    newsConfigForm: document.getElementById("news-config-form"),
+    newsFinnhubKey: document.getElementById("news-finnhub-key"),
+    newsSecUa: document.getElementById("news-sec-ua"),
+    newsDefaultDays: document.getElementById("news-default-days"),
+    newsDefaultLimit: document.getElementById("news-default-limit"),
+    newsGoogleZh: document.getElementById("news-google-zh"),
+    newsRedditId: document.getElementById("news-reddit-id"),
+    newsRedditSecret: document.getElementById("news-reddit-secret"),
+    newsRedditUa: document.getElementById("news-reddit-ua"),
+    newsRedditSubs: document.getElementById("news-reddit-subs"),
+    newsSocialMinScore: document.getElementById("news-social-min-score"),
+    newsSocialOff: document.getElementById("news-social-off"),
+    newsAutoSummary: document.getElementById("news-auto-summary"),
+    newsSentimentEngine: document.getElementById("news-sentiment-engine"),
+    newsLlmProvider: document.getElementById("news-llm-provider"),
+    newsLlmModel: document.getElementById("news-llm-model"),
+    newsLlmKey: document.getElementById("news-llm-key"),
+    newsLlmBaseUrl: document.getElementById("news-llm-base-url"),
+    newsLlmMaxItems: document.getElementById("news-llm-max-items"),
+    newsConfigFeedback: document.getElementById("news-config-feedback"),
   };
 
   const CHAT_WELCOME_HTML = els.chatMessages
@@ -323,6 +368,7 @@
       els.dockExpandBtn.textContent = "收起";
     }
     if (tabName === "watchlist") loadWatchlist();
+    if (tabName === "news") loadNewsBundle(state.symbol);
     setTimeout(relayoutCharts, 60);
   }
 
@@ -991,6 +1037,492 @@
       .join("");
   }
 
+  function safeExternalUrl(value) {
+    try {
+      const url = new URL(String(value || ""));
+      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function relativeTimeHtml(iso) {
+    const ts = Date.parse(iso || "");
+    if (!Number.isFinite(ts)) return `<span>${escapeHtml(iso || "-")}</span>`;
+    const diffMinutes = Math.round((Date.now() - ts) / 60000);
+    let relative = `${Math.max(1, Math.round(diffMinutes / 1440))} 天前`;
+    if (diffMinutes < 1) relative = "刚刚";
+    else if (diffMinutes < 60) relative = `${diffMinutes} 分钟前`;
+    else if (diffMinutes < 1440) relative = `${Math.round(diffMinutes / 60)} 小时前`;
+    const local = new Date(ts).toLocaleString();
+    return `<span title="${escapeHtml(local)}">${relative}</span>`;
+  }
+
+  function sentimentTone(value) {
+    if (value == null) return "neutral";
+    if (Number(value) >= 60) return "bull";
+    if (Number(value) <= 40) return "bear";
+    return "neutral";
+  }
+
+  function updateNewsZhButton() {
+    if (!els.newsZhBtn) return;
+    const ready = Boolean(state.newsConfig?.llm?.ready);
+    els.newsZhBtn.disabled = !ready;
+    els.newsZhBtn.title = ready
+      ? `使用 ${state.newsConfig?.llm?.display_label || "已配置模型"} 生成中文摘要`
+      : "请先在「新闻与舆情」设置中配置可用大模型";
+  }
+
+  function applyNewsConfigToForm(cfg) {
+    const news = cfg.news || {};
+    const social = cfg.social || {};
+    const llm = cfg.llm || {};
+    const sourceSet = new Set(news.sources || []);
+    document.querySelectorAll("[data-news-src]").forEach((cb) => {
+      cb.checked = sourceSet.has(cb.dataset.newsSrc);
+    });
+    if (els.newsFinnhubKey) {
+      els.newsFinnhubKey.value = "";
+      els.newsFinnhubKey.placeholder = news.finnhub_api_key ? `已配置 ${news.finnhub_api_key}` : "未配置，留空表示不修改";
+    }
+    if (els.newsSecUa) {
+      els.newsSecUa.value = news.sec_user_agent_custom ? news.sec_user_agent : "";
+      els.newsSecUa.placeholder = news.sec_user_agent_custom
+        ? "留空表示使用默认 UA"
+        : "默认 us-stock-dot-kit/0.1 (contact: unset)，建议配置邮箱";
+    }
+    if (els.newsDefaultDays) els.newsDefaultDays.value = news.default_days ?? 7;
+    if (els.newsDefaultLimit) els.newsDefaultLimit.value = news.default_limit ?? 30;
+    if (els.newsGoogleZh) els.newsGoogleZh.checked = Boolean(news.google_zh);
+    if (els.newsRedditId) {
+      els.newsRedditId.value = "";
+      els.newsRedditId.placeholder = social.reddit_client_id ? `已配置 ${social.reddit_client_id}` : "未配置";
+    }
+    if (els.newsRedditSecret) {
+      els.newsRedditSecret.value = "";
+      els.newsRedditSecret.placeholder = social.reddit_client_secret ? "已配置（留空不修改）" : "未配置";
+    }
+    if (els.newsRedditUa) els.newsRedditUa.value = social.reddit_user_agent || "";
+    if (els.newsRedditSubs) els.newsRedditSubs.value = (social.subreddits || []).join(",");
+    if (els.newsSocialMinScore) els.newsSocialMinScore.value = social.min_score ?? 2;
+    if (els.newsSocialOff) els.newsSocialOff.checked = (social.sources || []).length === 0;
+    if (els.newsAutoSummary) els.newsAutoSummary.checked = Boolean(llm.summary_enabled);
+    if (els.newsSentimentEngine) els.newsSentimentEngine.value = llm.sentiment_engine || news.sentiment_engine || "lexicon";
+    if (els.newsLlmProvider) els.newsLlmProvider.value = llm.provider || "";
+    if (els.newsLlmModel) els.newsLlmModel.value = llm.model || "";
+    if (els.newsLlmKey) {
+      els.newsLlmKey.value = "";
+      els.newsLlmKey.placeholder = llm.api_key ? `已配置 ${llm.api_key}` : "留空表示不修改";
+    }
+    if (els.newsLlmBaseUrl) els.newsLlmBaseUrl.value = llm.base_url || "";
+    if (els.newsLlmMaxItems) els.newsLlmMaxItems.value = llm.max_items ?? 20;
+    updateNewsZhButton();
+  }
+
+  async function loadNewsConfig() {
+    try {
+      const res = await fetch("/api/news/config");
+      if (!res.ok) return;
+      const cfg = await res.json();
+      state.newsConfig = cfg;
+      applyNewsConfigToForm(cfg);
+      if (state.newsSub === "social") renderNewsPanel();
+    } catch (_) {}
+  }
+
+  function populateNewsSourceFilter() {
+    if (!els.newsSourceFilter) return;
+    const providers = [...new Set((state.newsPayload?.items || []).map((item) => item.provider).filter(Boolean))].sort();
+    const previous = new Set([...els.newsSourceFilter.selectedOptions].map((option) => option.value));
+    const keep = previous.size ? previous : new Set(providers);
+    els.newsSourceFilter.innerHTML = providers
+      .map((provider) => `<option value="${escapeHtml(provider)}"${keep.has(provider) ? " selected" : ""}>${escapeHtml(provider)}</option>`)
+      .join("");
+  }
+
+  function filteredNewsItems() {
+    const items = state.newsPayload?.items || [];
+    const byKind = items.filter((item) =>
+      state.newsSub === "filings" ? item.kind === "filing" : item.kind !== "filing"
+    );
+    const selected = new Set([...(els.newsSourceFilter?.selectedOptions || [])].map((option) => option.value));
+    const tag = els.newsTagFilter?.value || "";
+    return byKind.filter(
+      (item) =>
+        (!selected.size || selected.has(item.provider)) &&
+        (!tag || (item.tags || []).includes(tag))
+    );
+  }
+
+  function newsSentimentDot(label) {
+    const tone = label === "利好" ? "bull" : label === "利空" ? "bear" : "neutral";
+    return `<span class="sent-dot ${tone}" title="${escapeHtml(label || "中性")}"></span>`;
+  }
+
+  function newsItemHtml(item) {
+    const url = safeExternalUrl(item.url);
+    const titleText = item.zh_headline || item.headline || "";
+    const title = url
+      ? `<a class="news-title" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(titleText)}</a>`
+      : `<span class="news-title">${escapeHtml(titleText)}</span>`;
+    const original = item.zh_headline && item.headline
+      ? `<div class="news-orig">${escapeHtml(item.headline)}</div>`
+      : "";
+    const tags = (item.tags || [])
+      .map((tag) => `<span class="news-tag">${escapeHtml(tag)}</span>`)
+      .join("");
+    const summary = item.summary
+      ? `<div class="news-summary collapsed">${escapeHtml(item.summary)}</div>`
+      : "";
+    return `
+      <div class="news-item">
+        <div class="news-meta">
+          ${relativeTimeHtml(item.published_at)} · ${escapeHtml(item.source || "-")} ·
+          <span class="news-provider">${escapeHtml(item.provider || "-")}</span>
+          ${newsSentimentDot(item.sentiment_label)}${escapeHtml(item.sentiment_label || "中性")}
+        </div>
+        <div class="news-headline">${title}${original}</div>
+        <div class="news-tags">${tags}</div>
+        ${summary}
+      </div>`;
+  }
+
+  function renderSocialMetrics() {
+    if (!els.newsSocialMetrics) return;
+    const visible = state.newsSub === "social";
+    els.newsSocialMetrics.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    const metrics = state.socialPayload?.metrics || {};
+    const ratio = metrics.mention_ratio;
+    const communities = (metrics.top_communities || [])
+      .map((item) => `r/${escapeHtml(item.name)} (${Number(item.count) || 0})`)
+      .join("、") || "-";
+    els.newsSocialMetrics.innerHTML = `
+      <span>24h 提及 <strong>${Number(metrics.mentions_24h) || 0}</strong></span>
+      <span>7d 提及 <strong>${Number(metrics.mentions_7d) || 0}</strong></span>
+      <span>热度 <strong>${ratio == null ? "样本不足" : `${escapeHtml(ratio)}x`}</strong></span>
+      <span>24h 互动 <strong>${Number(metrics.engagement_24h) || 0}</strong></span>
+      <span>热门板块 <strong>${communities}</strong></span>`;
+  }
+
+  function renderSocialList() {
+    if (!els.newsListWrap) return;
+    if (state.newsConfig && state.newsConfig.providers?.reddit?.configured === false) {
+      els.newsListWrap.innerHTML = `
+        <div class="empty-hint">
+          Reddit 未配置。请前往「设置 → 新闻与舆情」填写官方 OAuth 应用 Client ID / Secret。
+          <button type="button" class="btn btn-ghost btn-sm" data-open-news-settings>去设置</button>
+        </div>`;
+      return;
+    }
+    const posts = state.socialPayload?.posts || [];
+    if (!posts.length) {
+      els.newsListWrap.innerHTML = '<div class="empty-hint">暂无匹配的热帖（Reddit 可能未配置或本周无讨论）。</div>';
+      return;
+    }
+    els.newsListWrap.innerHTML = posts
+      .map((post) => {
+        const url = safeExternalUrl(post.url);
+        const title = url
+          ? `<a class="news-title" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(post.title || "")}</a>`
+          : `<span class="news-title">${escapeHtml(post.title || "")}</span>`;
+        return `
+          <div class="news-item">
+            <div class="news-meta">
+              r/${escapeHtml(post.community || "-")} · 👍${Number(post.likes) || 0} · 💬${Number(post.comments) || 0} ·
+              ${relativeTimeHtml(post.created_at)} ${newsSentimentDot(post.sentiment_label)}
+            </div>
+            <div class="news-headline">${title}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function renderNewsSourceStatus() {
+    if (!els.newsSourceStatus) return;
+    const labels = { ok: "✓", skipped: "未配置", error: "错误", unavailable: "不可用", not_implemented: "后续" };
+    const parts = [];
+    const sources = state.newsPayload?.meta?.sources || {};
+    Object.entries(sources).forEach(([name, meta]) => {
+      const status = meta?.status || "error";
+      const count = status === "ok" ? `${Number(meta?.count) || 0}` : "";
+      parts.push(`${escapeHtml(name)} ${labels[status] || status}${count}`);
+    });
+    const socialSources = state.socialPayload?.meta?.sources || {};
+    Object.entries(socialSources).forEach(([name, meta]) => {
+      if (name === "reddit" && !(state.newsPayload || state.socialPayload)) return;
+      const status = meta?.status || "error";
+      const count = status === "ok" ? `${Number(meta?.count) || 0}` : "";
+      parts.push(`${escapeHtml(name)} ${labels[status] || status}${count}`);
+    });
+    els.newsSourceStatus.innerHTML = parts.join(" · ");
+  }
+
+  function renderNewsPanel() {
+    if (!els.newsListWrap) return;
+    const allItems = state.newsPayload?.items || [];
+    if (els.newsCountBadge) els.newsCountBadge.textContent = String(allItems.length);
+    document.querySelectorAll("[data-news-sub]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.newsSub === state.newsSub);
+    });
+    if (state.newsSub === "social") {
+      renderSocialList();
+      renderSocialMetrics();
+      renderNewsSourceStatus();
+      return;
+    }
+    renderSocialMetrics();
+    if (!state.newsPayload) {
+      const message = state.newsAbort
+        ? "正在加载新闻与公告..."
+        : "新闻与公告未能加载，请点击「刷新」重试。";
+      els.newsListWrap.innerHTML = `<div class="empty-hint">${message}</div>`;
+      renderNewsSourceStatus();
+      return;
+    }
+    const items = filteredNewsItems();
+    if (!items.length) {
+      els.newsListWrap.innerHTML = `<div class="empty-hint">${state.newsSub === "filings" ? "暂无公告" : "暂无新闻"}。</div>`;
+      renderNewsSourceStatus();
+      return;
+    }
+    els.newsListWrap.innerHTML = items.map(newsItemHtml).join("");
+    renderNewsSourceStatus();
+  }
+
+  function renderSentimentCard() {
+    if (!els.sentSummary) return;
+    const index = state.sentimentIndex;
+    if (!index) {
+      els.sentSummary.textContent = "样本不足";
+      els.sentSummary.className = "sent-summary neutral";
+      if (els.sentBarNews) {
+        els.sentBarNews.style.width = "0%";
+        els.sentBarNews.className = "sent-bar-fill neutral";
+      }
+      if (els.sentBarSocial) {
+        els.sentBarSocial.style.width = "0%";
+        els.sentBarSocial.className = "sent-bar-fill neutral";
+      }
+      if (els.sentNewsVal) els.sentNewsVal.textContent = "--";
+      if (els.sentSocialVal) els.sentSocialVal.textContent = "--";
+      return;
+    }
+    const value = index.value;
+    els.sentSummary.textContent = value == null ? "样本不足" : `${value} / 100 · ${index.label || ""}`;
+    els.sentSummary.className = `sent-summary ${sentimentTone(value)}`;
+    const applyBar = (element, block, labelElement) => {
+      const subValue = block?.value;
+      if (element) {
+        element.style.width = subValue == null ? "0%" : `${Math.max(0, Math.min(100, subValue))}%`;
+        element.className = `sent-bar-fill ${sentimentTone(subValue)}`;
+      }
+      if (labelElement) {
+        labelElement.textContent =
+          subValue == null ? `样本不足 · ${Number(block?.count) || 0} 条` : `${subValue} · ${Number(block?.count) || 0} 条`;
+      }
+    };
+    applyBar(els.sentBarNews, index.news, els.sentNewsVal);
+    applyBar(els.sentBarSocial, index.social, els.sentSocialVal);
+    if (index.social?.mention_ratio != null && els.sentSocialVal) {
+      els.sentSocialVal.textContent += ` · ${index.social.mention_ratio}x`;
+    }
+    if (els.sentDisclaimer) {
+      els.sentDisclaimer.textContent = index.disclaimer || "情绪指数仅供参考，不计入技术综合评分，不构成投资建议。";
+    }
+  }
+
+  function renderNewsBrief() {
+    if (!els.newsBriefList) return;
+    const items = (state.newsPayload?.items || []).filter((item) => item.kind !== "filing").slice(0, 3);
+    if (!items.length) {
+      els.newsBriefList.innerHTML = '<div class="empty-hint">暂无要闻</div>';
+      return;
+    }
+    els.newsBriefList.innerHTML = items
+      .map((item) => {
+        const url = safeExternalUrl(item.url);
+        const title = item.zh_headline || item.headline || "";
+        return url
+          ? `<div class="news-brief-item"><a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a></div>`
+          : `<div class="news-brief-item"><span>${escapeHtml(title)}</span></div>`;
+      })
+      .join("");
+  }
+
+  async function loadNewsBundle(symbol, options = {}) {
+    if (!symbol) return;
+    const force = Boolean(options.force);
+    const changed = state.newsSymbol !== symbol;
+    if (!force && !changed && (state.newsPayload || state.newsAbort)) return;
+    state.newsSymbol = symbol;
+    if (state.newsAbort) state.newsAbort.abort();
+    const controller = new AbortController();
+    state.newsAbort = controller;
+    if (changed) {
+      state.newsPayload = null;
+      state.socialPayload = null;
+      state.sentimentIndex = null;
+      populateNewsSourceFilter();
+      renderNewsPanel();
+      renderSentimentCard();
+      renderNewsBrief();
+    }
+    if (!changed && !state.newsPayload) renderNewsPanel();
+    if (els.newsStatus) els.newsStatus.textContent = "加载新闻与舆情...";
+    const params = new URLSearchParams({ symbol });
+    if (force) params.set("refresh", "true");
+    const query = params.toString();
+    const loadOne = async (kind, url) => {
+      const res = await fetch(url, { signal: controller.signal });
+      if (!res.ok) {
+        const detail = await res.json().catch(() => ({}));
+        if (res.status === 404 && detail.detail === "Not Found") {
+          throw new Error("后端未提供该接口，请确认 Web 服务已更新并重启");
+        }
+        throw new Error(typeof detail.detail === "string" ? detail.detail : `HTTP ${res.status}`);
+      }
+      return { kind, data: await res.json() };
+    };
+    const results = await Promise.allSettled([
+      loadOne("news", `/api/news?${query}`),
+      loadOne("social", `/api/social?${query}`),
+      loadOne("sentiment", `/api/sentiment?${query}`),
+    ]);
+    if (controller.signal.aborted || state.newsSymbol !== symbol) return;
+    state.newsAbort = null;
+    const errors = [];
+    const labels = ["新闻与公告", "Reddit 舆情", "情绪指数"];
+    results.forEach((result, index) => {
+      if (result.status === "rejected") {
+        errors.push(`${labels[index]}：${result.reason?.message || "请求失败"}`);
+        return;
+      }
+      const { kind, data } = result.value;
+      if (kind === "news") {
+        state.newsPayload = data;
+        populateNewsSourceFilter();
+      } else if (kind === "social") {
+        state.socialPayload = data;
+      } else {
+        state.sentimentIndex = data.sentiment_index || null;
+      }
+    });
+    renderNewsPanel();
+    renderSentimentCard();
+    renderNewsBrief();
+    if (els.newsStatus) {
+      const count = state.newsPayload?.items?.length || 0;
+      els.newsStatus.textContent = errors.length
+        ? `${errors.length === results.length ? "加载失败" : "部分加载失败"} · ${errors[0]}`
+        : `已加载 ${count} 条 · ${state.newsPayload?.meta?.cached ? "缓存" : "实时"}`;
+    }
+  }
+
+  async function generateNewsSummary() {
+    if (!state.newsPayload?.items?.length) {
+      if (els.newsStatus) els.newsStatus.textContent = "暂无可摘要的新闻。";
+      return;
+    }
+    els.newsZhBtn.disabled = true;
+    if (els.newsStatus) els.newsStatus.textContent = "调用大模型生成中文摘要...";
+    try {
+      const res = await fetch("/api/news/summarize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol: state.newsSymbol || state.symbol }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || !out.ok) throw new Error(out.error || out.detail || `HTTP ${res.status}`);
+      if (Array.isArray(out.items) && out.items.length) state.newsPayload.items = out.items;
+      renderNewsPanel();
+      renderNewsBrief();
+      if (els.newsStatus) {
+        const failed = out.failed ? `，失败 ${out.failed}` : "";
+        els.newsStatus.textContent = `中文摘要完成：更新 ${out.updated || 0}，缓存 ${out.cached || 0}${failed} · ${out.model || ""}`;
+      }
+    } catch (err) {
+      if (els.newsStatus) els.newsStatus.textContent = `中文摘要失败：${err.message}`;
+    } finally {
+      updateNewsZhButton();
+    }
+  }
+
+  async function saveNewsConfig(event) {
+    event.preventDefault();
+    const sources = [...document.querySelectorAll("[data-news-src]:checked")].map((cb) => cb.dataset.newsSrc);
+    const payload = {
+      news_sources: sources.join(","),
+      finnhub_api_key: els.newsFinnhubKey.value.trim(),
+      sec_user_agent: els.newsSecUa.value.trim(),
+      news_default_days: Number(els.newsDefaultDays.value) || 7,
+      news_default_limit: Number(els.newsDefaultLimit.value) || 30,
+      news_google_zh: els.newsGoogleZh.checked,
+      social_sources: els.newsSocialOff.checked ? "off" : "reddit",
+      reddit_client_id: els.newsRedditId.value.trim(),
+      reddit_client_secret: els.newsRedditSecret.value.trim(),
+      reddit_user_agent: els.newsRedditUa.value.trim(),
+      reddit_subreddits: els.newsRedditSubs.value.trim(),
+      social_min_score: Number(els.newsSocialMinScore.value) || 0,
+      news_sentiment_engine: els.newsSentimentEngine.value,
+      news_llm_summary: els.newsAutoSummary.checked,
+      news_llm_provider: els.newsLlmProvider.value,
+      news_llm_model: els.newsLlmModel.value.trim(),
+      news_llm_api_key: els.newsLlmKey.value.trim(),
+      news_llm_base_url: els.newsLlmBaseUrl.value.trim(),
+      news_llm_max_items: Number(els.newsLlmMaxItems.value) || 20,
+    };
+    if (els.newsConfigFeedback) {
+      els.newsConfigFeedback.textContent = "保存中...";
+      els.newsConfigFeedback.classList.remove("neg", "error");
+    }
+    try {
+      const res = await fetch("/api/news/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.detail || out.error || `HTTP ${res.status}`);
+      state.newsConfig = out;
+      applyNewsConfigToForm(out);
+      if (els.newsConfigFeedback) els.newsConfigFeedback.textContent = "新闻与舆情设置已保存。";
+      loadNewsBundle(state.symbol, { force: true });
+    } catch (err) {
+      if (els.newsConfigFeedback) {
+        els.newsConfigFeedback.textContent = `保存失败：${err.message}`;
+        els.newsConfigFeedback.classList.add("neg", "error");
+      }
+    }
+  }
+
+  async function testNewsProvider(provider, button) {
+    if (!els.newsConfigFeedback) return;
+    button.disabled = true;
+    els.newsConfigFeedback.textContent = `正在测试 ${provider}...`;
+    els.newsConfigFeedback.classList.remove("neg", "error");
+    try {
+      const res = await fetch("/api/news/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, symbol: state.symbol || "AAPL" }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.ok) {
+        els.newsConfigFeedback.textContent = `${provider} 测试成功：${out.message || `${out.count || 0} 条`}`;
+      } else {
+        els.newsConfigFeedback.textContent = `${provider} 测试失败：${out.message || out.error || out.detail || `HTTP ${res.status}`}`;
+        els.newsConfigFeedback.classList.add("neg", "error");
+      }
+    } catch (err) {
+      els.newsConfigFeedback.textContent = `${provider} 测试失败：${err.message}`;
+      els.newsConfigFeedback.classList.add("neg", "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   async function refreshAll() {
     const sym = state.symbol;
     closeKlineStream();
@@ -1052,6 +1584,7 @@
     } finally {
       els.chartLoading.classList.add("hidden");
     }
+    loadNewsBundle(sym);
   }
 
   // Screener
@@ -2944,6 +3477,33 @@
       renderWatchlistSummary(state.watchlist);
     }
   });
+  els.newsRefreshBtn?.addEventListener("click", () => loadNewsBundle(state.symbol, { force: true }));
+  els.newsZhBtn?.addEventListener("click", generateNewsSummary);
+  els.newsBriefMore?.addEventListener("click", () => {
+    switchDockTab("news");
+    loadNewsBundle(state.symbol);
+  });
+  document.querySelectorAll("[data-news-sub]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      state.newsSub = btn.dataset.newsSub || "news";
+      renderNewsPanel();
+    })
+  );
+  els.newsSourceFilter?.addEventListener("change", renderNewsPanel);
+  els.newsTagFilter?.addEventListener("change", renderNewsPanel);
+  els.newsListWrap?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-open-news-settings]")) {
+      openModal("news");
+      return;
+    }
+    const summary = event.target.closest(".news-summary");
+    if (summary) summary.classList.toggle("collapsed");
+  });
+  els.newsConfigForm?.addEventListener("submit", saveNewsConfig);
+  document.querySelectorAll("[data-news-test]").forEach((btn) =>
+    btn.addEventListener("click", () => testNewsProvider(btn.dataset.newsTest, btn))
+  );
+
   els.mmsTestBtn?.addEventListener("click", () => testMoomooConnection());
   els.mmsSaveBtn?.addEventListener("click", () => saveMoomooConfig());
   els.mmsSaveSyncBtn?.addEventListener("click", () => saveMoomooConfig({ syncAfter: true }));
@@ -3095,9 +3655,14 @@
     document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.modalTab === tabName));
     els.llmConfigForm.classList.toggle("hidden", tabName !== "llm");
     els.dsConfigForm.classList.toggle("hidden", tabName !== "datasource");
+    els.newsConfigForm?.classList.toggle("hidden", tabName !== "news");
     els.moomooConfigForm.classList.toggle("hidden", tabName !== "moomoo");
     setLlmFeedback("");
     els.dsFeedback.textContent = "";
+    if (els.newsConfigFeedback) {
+      els.newsConfigFeedback.textContent = "";
+      els.newsConfigFeedback.classList.remove("neg", "error");
+    }
     setMoomooFeedback("");
     if (tabName !== "moomoo") clearOpendPoll();
     els.settingsModal.classList.remove("hidden");
@@ -3106,6 +3671,8 @@
       if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
         loadLocalModels(els.cfgProvider.value);
       }
+    } else if (tabName === "news") {
+      loadNewsConfig();
     } else if (tabName === "moomoo") {
       loadMoomooConfig();
       loadMoomooOpEndStatus().then((status) => {
@@ -3360,6 +3927,10 @@
   loadLlmStatus();
   loadDataSourceStatus();
   loadChatSessions();
+  loadNewsConfig();
   setInterval(loadAlerts, 30000);
   setInterval(loadWatchlist, 60000);
+  state.newsRefreshTimer = setInterval(() => {
+    if (!document.hidden) loadNewsBundle(state.symbol, { force: true });
+  }, 300000);
 })();

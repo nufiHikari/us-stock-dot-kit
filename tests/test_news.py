@@ -1,0 +1,819 @@
+"""Unit tests for the news aggregation core (100% mocked, no network)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fastapi.testclient import TestClient
+
+from tvdot import market_data
+from tvdot import news as news_mod
+
+with patch("dotenv.load_dotenv"):
+    from tvdot import web_server
+
+
+class _FakeResponse:
+    def __init__(self, status_code=200, text="", json_data=None, headers=None):
+        self.status_code = status_code
+        self._text = text
+        self._json = json_data
+        self.headers = headers or {}
+
+    @property
+    def text(self):
+        return self._text
+
+    def json(self):
+        return self._json
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _FakeClient:
+    def __init__(self, get_handler=None, post_handler=None):
+        self.get_handler = get_handler
+        self.post_handler = post_handler
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def get(self, url, headers=None, params=None):
+        self.calls.append(("GET", url, headers or {}, params or {}))
+        return self.get_handler(url, headers or {}, params or {})
+
+    def post(self, url, headers=None, params=None, data=None, json=None, auth=None):
+        self.calls.append(("POST", url, headers or {}, data or {}))
+        return self.post_handler(url, headers or {}, data or {})
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt=None):
+    return (dt or _utc_now()).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _raw_item(**overrides):
+    base = {
+        "id": "test:1",
+        "kind": "news",
+        "symbol": "TEST",
+        "related": [],
+        "headline": "NVIDIA beats estimates",
+        "summary": "",
+        "url": "https://example.com/a",
+        "source": "Reuters",
+        "provider": "yahoo",
+        "providers": ["yahoo"],
+        "published_at": _iso(),
+        "image": None,
+        "lang": "en",
+        "tags": [],
+        "sentiment": None,
+        "sentiment_label": None,
+        "zh_headline": None,
+        "zh_summary": None,
+        "llm_label": None,
+    }
+    base.update(overrides)
+    return base
+
+
+class NewsTestCase(unittest.TestCase):
+    def setUp(self):
+        market_data.clear_ohlcv_cache()
+        news_mod._SHORT_NAME_CACHE.clear()
+
+
+class YahooAdapterTests(NewsTestCase):
+    def test_new_and_old_payload_are_mapped(self):
+        now = _utc_now()
+        payload = [
+            {
+                "id": "new-1",
+                "content": {
+                    "id": "content-1",
+                    "title": "NVIDIA beats estimates",
+                    "summary": "<p>Strong <b>revenue</b></p>",
+                    "pubDate": _iso(now - timedelta(hours=2)),
+                    "provider": {"displayName": "Reuters"},
+                    "canonicalUrl": {"url": "https://example.com/news/1?utm_source=feed"},
+                    "thumbnail": {"originalUrl": "https://example.com/img/1.jpg"},
+                    "contentType": "STORY",
+                    "relatedTickers": ["AMD", "NVDA"],
+                },
+            },
+            {
+                "title": "NVIDIA announces new chip",
+                "link": "https://example.com/news/2",
+                "publisher": "Benzinga",
+                "providerPublishTime": int((now - timedelta(hours=3)).timestamp()),
+                "relatedTickers": ["NVDA"],
+            },
+            {
+                "title": "Podcast only",
+                "link": "https://example.com/podcast",
+                "publisher": "Yahoo Finance",
+                "providerPublishTime": int(now.timestamp()),
+                "content": {"contentType": "PODCAST", "title": "Podcast only", "pubDate": _iso(now)},
+            },
+        ]
+        fake_ticker = MagicMock()
+        fake_ticker.news = payload
+        with patch.object(news_mod.yf, "Ticker", return_value=fake_ticker):
+            result = news_mod.fetch_news(
+                "NVDA", days=7, sources=["yahoo"], refresh=True, with_sentiment=False
+            )
+        self.assertEqual(result["meta"]["sources"]["yahoo"]["status"], "ok")
+        self.assertEqual(len(result["items"]), 2)
+        first = result["items"][0]
+        self.assertEqual(first["id"], "yahoo:content-1")
+        self.assertEqual(first["headline"], "NVIDIA beats estimates")
+        self.assertEqual(first["summary"], "Strong revenue")
+        self.assertEqual(first["source"], "Reuters")
+        self.assertEqual(first["related"], ["AMD"])
+        self.assertEqual(first["image"], "https://example.com/img/1.jpg")
+        self.assertTrue(first["published_at"].endswith("Z"))
+        second = result["items"][1]
+        self.assertTrue(second["id"].startswith("yahoo:"))
+        self.assertNotEqual(second["id"], "yahoo:content-1")
+        self.assertEqual(second["source"], "Benzinga")
+
+    def test_yahoo_dash_conversion(self):
+        self.assertEqual(news_mod._yahoo_symbol("BRK.B"), "BRK-B")
+
+
+class AlpacaAdapterTests(NewsTestCase):
+    def test_mapping_and_headers(self):
+        now = _utc_now()
+        payload = {
+            "news": [
+                {
+                    "id": 101,
+                    "headline": "NVIDIA wins contract",
+                    "summary": "A large contract",
+                    "author": "staff",
+                    "created_at": _iso(now - timedelta(hours=1)),
+                    "updated_at": _iso(now - timedelta(hours=1)),
+                    "url": "https://example.com/alpaca/1",
+                    "symbols": ["NVDA", "AMD"],
+                    "source": "benzinga",
+                    "images": [
+                        {"size": "large", "url": "https://example.com/large.jpg"},
+                        {"size": "small", "url": "https://example.com/small.jpg"},
+                    ],
+                }
+            ]
+        }
+        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(200, json_data=payload))
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"}, clear=True), patch.object(
+            news_mod.httpx, "Client", return_value=fake
+        ):
+            result = news_mod.fetch_news("NVDA", sources=["alpaca"], refresh=True, with_sentiment=False)
+        item = result["items"][0]
+        self.assertEqual(item["id"], "alpaca:101")
+        self.assertEqual(item["headline"], "NVIDIA wins contract")
+        self.assertEqual(item["related"], ["AMD"])
+        self.assertEqual(item["image"], "https://example.com/small.jpg")
+        call = fake.calls[0]
+        self.assertEqual(call[1], "https://data.alpaca.markets/v1beta1/news")
+        self.assertEqual(call[2]["APCA-API-KEY-ID"], "key")
+        self.assertEqual(call[3]["symbols"], "NVDA")
+        self.assertEqual(call[3]["include_content"], "false")
+
+
+class FinnhubAdapterTests(NewsTestCase):
+    def test_mapping_and_query(self):
+        now = _utc_now()
+        payload = [
+            {
+                "id": 202,
+                "headline": "NVIDIA downgraded",
+                "summary": "Weak outlook",
+                "source": "Reuters",
+                "url": "https://example.com/finnhub/1",
+                "image": "https://example.com/f.jpg",
+                "datetime": int((now - timedelta(hours=4)).timestamp()),
+                "related": "NVDA,AMD",
+                "category": "company",
+            }
+        ]
+        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(200, json_data=payload))
+        with patch.dict(os.environ, {"FINNHUB_API_KEY": "fh-key"}, clear=True), patch.object(
+            news_mod.httpx, "Client", return_value=fake
+        ):
+            result = news_mod.fetch_news("NVDA", sources=["finnhub"], refresh=True, with_sentiment=False)
+        item = result["items"][0]
+        self.assertEqual(item["id"], "finnhub:202")
+        self.assertEqual(item["related"], ["AMD"])
+        self.assertEqual(item["source"], "Reuters")
+        call = fake.calls[0]
+        self.assertEqual(call[1], "https://finnhub.io/api/v1/company-news")
+        self.assertEqual(call[3]["token"], "fh-key")
+        self.assertEqual(call[3]["symbol"], "NVDA")
+
+
+class GoogleAdapterTests(NewsTestCase):
+    def _rss(self, title, link, source, published):
+        return (
+            "<rss><channel><item>"
+            f"<title>{title}</title><link>{link}</link>"
+            f"<pubDate>{format_datetime(published)}</pubDate>"
+            f"<source>{source}</source><guid>{link}-guid</guid>"
+            "</item></channel></rss>"
+        )
+
+    def test_rss_mapping_and_source_split(self):
+        now = _utc_now()
+        rss = self._rss("NVIDIA beats estimates - Reuters", "https://example.com/g/1", "Reuters", now)
+        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(200, text=rss))
+        with patch.object(news_mod, "_company_short_name", return_value="NVIDIA"), patch.object(
+            news_mod.httpx, "Client", return_value=fake
+        ):
+            result = news_mod.fetch_news("NVDA", days=7, sources=["google"], refresh=True, with_sentiment=False)
+        item = result["items"][0]
+        self.assertEqual(item["headline"], "NVIDIA beats estimates")
+        self.assertEqual(item["source"], "Reuters")
+        self.assertEqual(item["lang"], "en")
+        self.assertEqual(item["provider"], "google")
+        self.assertIn("NVIDIA", fake.calls[0][3]["q"])
+        self.assertIn("when:7d", fake.calls[0][3]["q"])
+
+    def test_zh_request_adds_second_call(self):
+        now = _utc_now()
+        en_rss = self._rss("NVIDIA news - Reuters", "https://example.com/g/1", "Reuters", now)
+        zh_rss = self._rss("英伟达发布新品 - 新浪财经", "https://example.com/g/2", "新浪财经", now)
+
+        def handler(url, headers, params):
+            return _FakeResponse(200, text=zh_rss if params.get("hl") == "zh-CN" else en_rss)
+
+        fake = _FakeClient(get_handler=handler)
+        with patch.dict(os.environ, {"NEWS_GOOGLE_ZH": "true"}, clear=True), patch.object(
+            news_mod, "_company_short_name", return_value=None
+        ), patch.object(news_mod.httpx, "Client", return_value=fake):
+            result = news_mod.fetch_news("NVDA", days=7, sources=["google"], refresh=True, with_sentiment=False)
+        langs = sorted(item["lang"] for item in result["items"])
+        self.assertEqual(langs, ["en", "zh"])
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_company_short_name(self):
+        with patch.object(news_mod, "get_fundamentals", return_value={"name": "NVIDIA Corporation"}):
+            self.assertEqual(news_mod._company_short_name("NVDA"), "NVIDIA")
+        with patch.object(news_mod, "get_fundamentals", return_value={"name": "International Business Machines"}):
+            self.assertEqual(news_mod._company_short_name("IBM"), "International Business Machines")
+        news_mod._SHORT_NAME_CACHE.clear()
+        with patch.object(news_mod, "get_fundamentals", return_value={"name": "AAPL"}):
+            self.assertIsNone(news_mod._company_short_name("AAPL"))
+        news_mod._SHORT_NAME_CACHE.clear()
+        with patch.object(news_mod, "get_fundamentals", side_effect=RuntimeError("boom")):
+            self.assertIsNone(news_mod._company_short_name("MSFT"))
+
+
+class SecAdapterTests(NewsTestCase):
+    def _client(self):
+        now = _utc_now()
+        tickers = {"0": {"cik_str": 1045810, "ticker": "NVDA", "title": "NVIDIA CORP"}}
+        submissions = {
+            "filings": {
+                "recent": {
+                    "form": ["8-K", "10-Q", "S-1"],
+                    "filingDate": [
+                        (now - timedelta(days=1)).date().isoformat(),
+                        (now - timedelta(days=2)).date().isoformat(),
+                        (now - timedelta(days=3)).date().isoformat(),
+                    ],
+                    "acceptanceDateTime": [
+                        _iso(now - timedelta(days=1)),
+                        _iso(now - timedelta(days=2)),
+                        _iso(now - timedelta(days=3)),
+                    ],
+                    "accessionNumber": ["0001-23-456789", "0001-23-456790", "0001-23-456791"],
+                    "primaryDocument": ["doc8k.htm", "doc10q.htm", "docs1.htm"],
+                    "primaryDocDescription": ["8-K current report", "Quarterly report", "Registration"],
+                    "items": ["2.02,9.01", "", ""],
+                }
+            }
+        }
+
+        def handler(url, headers, params):
+            if url.endswith("company_tickers.json"):
+                return _FakeResponse(200, json_data=tickers)
+            return _FakeResponse(200, json_data=submissions)
+
+        return _FakeClient(get_handler=handler)
+
+    def test_cik_lookup_cache_and_filing_mapping(self):
+        fake = self._client()
+        env = {"SEC_USER_AGENT": "us-stock-dot-kit test@example.com"}
+        with patch.dict(os.environ, env, clear=True), patch.object(news_mod.httpx, "Client", return_value=fake):
+            first = news_mod.fetch_news("NVDA", days=7, sources=["sec"], refresh=True, with_sentiment=False)
+            second = news_mod.fetch_news("NVDA", days=7, sources=["sec"], refresh=True, with_sentiment=False)
+        self.assertEqual(first["meta"]["sources"]["sec"]["status"], "ok")
+        self.assertEqual(len(first["items"]), 3)
+        filing = [item for item in first["items"] if item["headline"].startswith("8-K")][0]
+        self.assertEqual(filing["kind"], "filing")
+        self.assertEqual(filing["headline"], "8-K：2.02 业绩发布")
+        self.assertEqual(filing["source"], "SEC EDGAR")
+        self.assertIn("/Archives/edgar/data/1045810/000123456789/doc8k.htm", filing["url"])
+        self.assertIn("tags", filing)
+        self.assertIn("filing", filing["tags"])
+        ticker_calls = [call for call in fake.calls if call[1].endswith("company_tickers.json")]
+        self.assertEqual(len(ticker_calls), 1)
+        self.assertEqual(ticker_calls[0][2]["User-Agent"], "us-stock-dot-kit test@example.com")
+        self.assertEqual(len(second["items"]), 3)
+
+    def test_default_sec_user_agent_note(self):
+        fake = self._client()
+        with patch.dict(os.environ, {}, clear=True), patch.object(news_mod.httpx, "Client", return_value=fake):
+            result = news_mod.fetch_news("NVDA", days=7, sources=["sec"], refresh=True, with_sentiment=False)
+        note = result["meta"]["sources"]["sec"].get("note", "")
+        self.assertIn("SEC_USER_AGENT", note)
+        self.assertEqual(fake.calls[0][2]["User-Agent"], news_mod.DEFAULT_SEC_USER_AGENT)
+
+    def test_non_us_symbol_skips_sec_without_request(self):
+        fake = _FakeClient()
+        with patch.object(news_mod.httpx, "Client", return_value=fake):
+            result = news_mod.fetch_news("BTC-USD", days=7, sources=["sec"], refresh=True, with_sentiment=False)
+        self.assertEqual(result["meta"]["sources"]["sec"]["status"], "skipped")
+        self.assertEqual(fake.calls, [])
+
+
+class DedupeTests(NewsTestCase):
+    def test_same_url_with_tracking_params_merges_and_prefers_priority(self):
+        now = _utc_now()
+        alpaca = _raw_item(
+            provider="alpaca", providers=["alpaca"], summary="",
+            url="https://www.reuters.com/x?utm_source=alpaca&guccounter=1", published_at=_iso(now),
+        )
+        yahoo = _raw_item(
+            provider="yahoo", providers=["yahoo"], summary="Details", image="https://img/x.jpg",
+            url="https://reuters.com/x/", published_at=_iso(now - timedelta(minutes=10)),
+            related=["AMD"],
+        )
+        merged = news_mod._dedupe([yahoo, alpaca])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["provider"], "alpaca")
+        self.assertEqual(merged[0]["providers"], ["alpaca", "yahoo"])
+        self.assertEqual(merged[0]["summary"], "Details")
+        self.assertEqual(merged[0]["image"], "https://img/x.jpg")
+        self.assertEqual(merged[0]["related"], ["AMD"])
+
+    def test_title_suffix_and_similarity_merge(self):
+        now = _utc_now()
+        first = _raw_item(headline="NVIDIA beats quarterly estimates - Reuters", published_at=_iso(now))
+        second = _raw_item(
+            headline="NVIDIA beats quarterly estimates - Bloomberg",
+            provider="google", providers=["google"], url="https://other.com/x",
+            published_at=_iso(now - timedelta(hours=2)),
+        )
+        third = _raw_item(
+            headline="NVIDIA beats quarterly estimate",
+            provider="finnhub", providers=["finnhub"], url="https://third.com/x",
+            published_at=_iso(now - timedelta(hours=3)),
+        )
+        merged = news_mod._dedupe([first, second, third])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["providers"], ["finnhub", "google", "yahoo"])
+
+    def test_title_similarity_outside_48h_window_does_not_merge(self):
+        older = _raw_item(
+            headline="NVIDIA beats estimates", url="https://a.com/1",
+            published_at=_iso(_utc_now() - timedelta(days=4)),
+        )
+        newer = _raw_item(
+            headline="NVIDIA beats estimates", url="https://b.com/2",
+            published_at=_iso(_utc_now()),
+        )
+        self.assertEqual(len(news_mod._dedupe([older, newer])), 2)
+
+    def test_filings_are_not_deduped_with_news(self):
+        now = _iso()
+        filing = _raw_item(kind="filing", provider="sec", providers=["sec"], url="https://sec.gov/x")
+        article = _raw_item(url="https://sec.gov/x", published_at=now)
+        self.assertEqual(len(news_mod._dedupe([filing, article])), 2)
+
+    def test_normalize_url(self):
+        self.assertEqual(
+            news_mod._normalize_url("https://www.Example.com/a/?utm_source=x&b=2&a=1&guccounter=1#frag"),
+            "example.com/a?a=1&b=2",
+        )
+
+
+class ProviderFailureTests(NewsTestCase):
+    def test_one_provider_failure_isolated(self):
+        now = _utc_now()
+        good = _raw_item(id="alpaca:1", provider="alpaca", providers=["alpaca"], published_at=_iso(now))
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        with patch.dict(news_mod.NEWS_PROVIDERS, {"yahoo": boom, "alpaca": lambda *a, **k: [good]}):
+            result = news_mod.fetch_news("ISOL", sources=["yahoo", "alpaca"], refresh=True, with_sentiment=False)
+        self.assertEqual(result["meta"]["sources"]["yahoo"]["status"], "error")
+        self.assertIn("boom", result["meta"]["sources"]["yahoo"]["error"])
+        self.assertEqual(result["meta"]["sources"]["alpaca"]["status"], "ok")
+        self.assertEqual(len(result["items"]), 1)
+
+    def test_provider_timeout_marked_error(self):
+        def slow(*args, **kwargs):
+            time.sleep(0.25)
+            return []
+
+        with patch.object(news_mod, "SOURCE_TIMEOUT_SECONDS", 0.05), patch.dict(
+            news_mod.NEWS_PROVIDERS, {"yahoo": slow}
+        ):
+            result = news_mod.fetch_news("SLOW", sources=["yahoo"], refresh=True, with_sentiment=False)
+        self.assertEqual(result["meta"]["sources"]["yahoo"]["status"], "error")
+        self.assertIn("超时", result["meta"]["sources"]["yahoo"]["error"])
+
+
+class BlockedSourceTests(NewsTestCase):
+    def test_403_is_unavailable_and_not_retried(self):
+        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(403, text="forbidden"))
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_API_SECRET": "s"}, clear=True), patch.object(
+            news_mod.httpx, "Client", return_value=fake
+        ):
+            result = news_mod.fetch_news("BLOCK", sources=["alpaca"], refresh=True, with_sentiment=False)
+        meta = result["meta"]["sources"]["alpaca"]
+        self.assertEqual(meta["status"], "unavailable")
+        self.assertIn("403", meta["error"])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_429_is_unavailable(self):
+        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(429, text="too many"))
+        with patch.dict(os.environ, {"FINNHUB_API_KEY": "k"}, clear=True), patch.object(
+            news_mod.httpx, "Client", return_value=fake
+        ):
+            result = news_mod.fetch_news("LIMIT", sources=["finnhub"], refresh=True, with_sentiment=False)
+        self.assertEqual(result["meta"]["sources"]["finnhub"]["status"], "unavailable")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_cloudflare_html_is_unavailable(self):
+        fake = _FakeClient(
+            get_handler=lambda *_: _FakeResponse(200, text="<html>Just a moment...</html>")
+        )
+        with patch.object(news_mod.httpx, "Client", return_value=fake):
+            result = news_mod.fetch_news("CF", sources=["google"], refresh=True, with_sentiment=False)
+        meta = result["meta"]["sources"]["google"]
+        self.assertEqual(meta["status"], "unavailable")
+        self.assertIn("验证页", meta["error"])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_check_blocked_markers(self):
+        self.assertIsNotNone(news_mod._check_blocked(_FakeResponse(401, text="")))
+        self.assertIn("challenges.cloudflare.com", news_mod._check_blocked(
+            _FakeResponse(200, text="see challenges.cloudflare.com")
+        ))
+        self.assertIn("captcha", news_mod._check_blocked(_FakeResponse(200, text="Please solve CAPTCHA")))
+        self.assertIsNone(news_mod._check_blocked(_FakeResponse(200, text="ok")))
+
+
+class MissingKeyTests(NewsTestCase):
+    def test_unconfigured_sources_are_skipped_without_http(self):
+        fake = MagicMock()
+        with patch.dict(os.environ, {}, clear=True), patch.object(news_mod.httpx, "Client", fake):
+            result = news_mod.fetch_news(
+                "NOKEY", sources=["alpaca", "finnhub"], refresh=True, with_sentiment=False
+            )
+        self.assertEqual(result["meta"]["sources"]["alpaca"]["status"], "skipped")
+        self.assertIn("Alpaca", result["meta"]["sources"]["alpaca"]["error"])
+        self.assertEqual(result["meta"]["sources"]["finnhub"]["status"], "skipped")
+        self.assertIn("Finnhub", result["meta"]["sources"]["finnhub"]["error"])
+        fake.assert_not_called()
+
+
+class CacheTests(NewsTestCase):
+    def test_cache_hit_and_refresh(self):
+        now = _utc_now()
+        calls = []
+
+        def provider(*args, **kwargs):
+            calls.append(1)
+            return [_raw_item(id="yahoo:cache", published_at=_iso(now))]
+
+        with patch.dict(news_mod.NEWS_PROVIDERS, {"yahoo": provider}):
+            first = news_mod.fetch_news("CACHE", days=3, sources=["yahoo"], with_sentiment=False)
+            second = news_mod.fetch_news("CACHE", days=3, sources=["yahoo"], with_sentiment=False)
+            self.assertFalse(first["meta"]["cached"])
+            self.assertTrue(second["meta"]["cached"])
+            self.assertEqual(len(calls), 1)
+            third = news_mod.fetch_news("CACHE", days=3, sources=["yahoo"], refresh=True, with_sentiment=False)
+            self.assertFalse(third["meta"]["cached"])
+            self.assertEqual(len(calls), 2)
+
+
+class TagTests(NewsTestCase):
+    def test_tag_rules(self):
+        cases = {
+            "earnings": "Company beats EPS and revenue estimates",
+            "guidance": "Management raises guidance outlook",
+            "analyst": "Analyst upgrade with higher price target",
+            "mna": "Company announces acquisition and merger",
+            "legal": "Company faces lawsuit and investigation",
+            "product": "Company unveils new chip partnership",
+            "insider": "Insider sells shares in Form 4 filing",
+            "capital": "Board approves dividend and buyback",
+        }
+        for tag, headline in cases.items():
+            with self.subTest(tag=tag):
+                self.assertIn(tag, news_mod._tag_item(_raw_item(headline=headline)))
+        self.assertIn("filing", news_mod._tag_item(_raw_item(kind="filing", headline="8-K")))
+
+
+class ProviderTestEndpointTests(NewsTestCase):
+    def test_test_news_provider_maps_status(self):
+        with patch.object(
+            news_mod,
+            "fetch_news",
+            return_value={"items": [], "meta": {"sources": {"yahoo": {"status": "ok", "count": 3}}}},
+        ):
+            result = news_mod.test_news_provider("yahoo")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["count"], 3)
+
+    def test_unknown_provider(self):
+        self.assertFalse(news_mod.test_news_provider("unknown")["ok"])
+
+
+class FormatMarkdownTests(NewsTestCase):
+    def test_markdown_contains_table_disclaimer_and_social(self):
+        news_result = {
+            "symbol": "NVDA",
+            "items": [_raw_item(headline="NVIDIA beats", url="https://example.com/1", tags=["earnings"], sentiment_label="利好")],
+        }
+        social = {"posts": [{"community": "wallstreetbets", "likes": 10, "comments": 2, "title": "NVDA moon", "url": "https://reddit.com/x"}]}
+        sentiment = {"value": 63, "label": "偏乐观", "disclaimer": "情绪指数仅供参考，不计入技术综合评分，不构成投资建议。"}
+        text = news_mod.format_news_markdown(news_result, social, sentiment)
+        self.assertIn("情绪指数", text)
+        self.assertIn("不计入技术综合评分", text)
+        self.assertIn("NVIDIA beats", text)
+        self.assertIn("Reddit 热帖 Top 5", text)
+        self.assertIn("wallstreetbets", text)
+
+
+def _news_payload(symbol="NVDA", count=3):
+    items = [
+        _raw_item(
+            id=f"yahoo:{index}",
+            symbol=symbol,
+            headline=[
+                "NVIDIA plunges after guidance cut",
+                "NVIDIA beats earnings estimates",
+                "NVIDIA announces new chip",
+            ][index % 3],
+            url=f"https://example.com/news/{index}",
+            published_at=_iso(_utc_now() - timedelta(hours=index)),
+        )
+        for index in range(count)
+    ]
+    return {
+        "symbol": symbol,
+        "items": items,
+        "meta": {
+            "fetched_at": _iso(),
+            "cached": False,
+            "days": 7,
+            "limit": 30,
+            "sources": {"yahoo": {"status": "ok", "count": count, "error": "", "elapsed_ms": 10}},
+        },
+    }
+
+
+def _social_payload(symbol="NVDA", count=3):
+    posts = [
+        {
+            "id": f"reddit:{index}",
+            "provider": "reddit",
+            "symbol": symbol,
+            "title": f"{symbol} discussion {index}",
+            "text": "",
+            "url": f"https://reddit.com/{index}",
+            "author": "user",
+            "community": "wallstreetbets",
+            "created_at": _iso(_utc_now() - timedelta(hours=index)),
+            "likes": 20 - index,
+            "comments": 3,
+            "reposts": None,
+            "upvote_ratio": 0.9,
+            "followers": None,
+            "cashtags": [symbol],
+            "sentiment": 0.2,
+            "sentiment_label": "利好",
+        }
+        for index in range(count)
+    ]
+    return {
+        "symbol": symbol,
+        "posts": posts,
+        "metrics": {
+            "mentions_24h": count,
+            "mentions_7d": count,
+            "mention_ratio": None,
+            "engagement_24h": 30,
+            "top_communities": [{"name": "wallstreetbets", "count": count}],
+        },
+        "meta": {"fetched_at": _iso(), "cached": False, "sources": {"reddit": {"status": "ok", "count": count}}},
+    }
+
+
+class NewsApiTests(unittest.TestCase):
+    def setUp(self):
+        market_data.clear_ohlcv_cache()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(web_server, "ENV_PATH", directory / ".env"))
+        self.enterContext(patch.object(web_server, "OUTPUTS_DIR", directory))
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.client = TestClient(web_server.app)
+        self.addCleanup(self.client.close)
+
+    def test_news_endpoint_calls_fetch_and_validates_symbol(self):
+        payload = _news_payload()
+        with patch.object(web_server, "fetch_news", return_value=payload) as fetch:
+            response = self.client.get(
+                "/api/news",
+                params={"symbol": "nvda", "days": 3, "limit": 5, "sources": "yahoo,google"},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["symbol"], "NVDA")
+        fetch.assert_called_once_with("NVDA", 3, 5, ["yahoo", "google"], refresh=False, with_sentiment=True)
+        self.assertEqual(self.client.get("/api/news", params={"symbol": "bad symbol!"}).status_code, 422)
+
+    def test_social_endpoint(self):
+        payload = _social_payload()
+        with patch.object(web_server, "fetch_social", return_value=payload) as fetch:
+            response = self.client.get("/api/social", params={"symbol": "nvda", "refresh": "true"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["symbol"], "NVDA")
+        fetch.assert_called_once_with("NVDA", refresh=True, limit=50)
+        self.assertEqual(self.client.get("/api/social", params={"symbol": ""}).status_code, 422)
+
+    def test_sentiment_endpoint_uses_cached_news_and_social(self):
+        with patch.object(web_server, "fetch_news", return_value=_news_payload()), patch.object(
+            web_server, "fetch_social", return_value=_social_payload()
+        ):
+            response = self.client.get("/api/sentiment", params={"symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIn("sentiment_index", body)
+        self.assertNotIn("score", body["sentiment_index"])
+        self.assertIn("disclaimer", body["sentiment_index"])
+        self.assertEqual(self.client.get("/api/sentiment", params={"symbol": "$$$"}).status_code, 422)
+
+    def test_config_masks_keys_and_configured_flags(self):
+        env = {
+            "FINNHUB_API_KEY": "abcdef123456",
+            "REDDIT_CLIENT_ID": "reddit-client-id-value",
+            "REDDIT_CLIENT_SECRET": "reddit-secret-value",
+            "NEWS_LLM_API_KEY": "llm-key-value",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            body = self.client.get("/api/news/config").json()
+        self.assertEqual(body["news"]["finnhub_api_key"], "abcd...3456")
+        self.assertNotEqual(body["social"]["reddit_client_id"], "reddit-client-id-value")
+        self.assertNotEqual(body["llm"]["api_key"], "llm-key-value")
+        self.assertTrue(body["providers"]["finnhub"]["configured"])
+        self.assertTrue(body["providers"]["reddit"]["configured"])
+        self.assertTrue(body["providers"]["yahoo"]["configured"])
+
+    def test_config_post_clear_and_clamp(self):
+        with patch.object(web_server, "_persist_env_updates") as persist:
+            response = self.client.post(
+                "/api/news/config",
+                json={
+                    "finnhub_api_key": "__clear__",
+                    "reddit_client_id": "new-id",
+                    "news_default_days": 99,
+                    "news_default_limit": 0,
+                    "social_sources": "reddit,x",
+                    "news_sentiment_engine": "LLM",
+                    "news_llm_summary": True,
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        updates = persist.call_args.args[0]
+        self.assertEqual(updates["FINNHUB_API_KEY"], "")
+        self.assertEqual(updates["REDDIT_CLIENT_ID"], "new-id")
+        self.assertEqual(updates["NEWS_DEFAULT_DAYS"], "30")
+        self.assertEqual(updates["NEWS_DEFAULT_LIMIT"], "1")
+        self.assertEqual(updates["SOCIAL_SOURCES"], "reddit,x")
+        self.assertEqual(updates["NEWS_SENTIMENT_ENGINE"], "llm")
+        self.assertEqual(updates["NEWS_LLM_SUMMARY"], "true")
+        with patch.object(web_server, "_persist_env_updates") as persist2:
+            self.client.post("/api/news/config", json={"finnhub_api_key": ""})
+        persist2.assert_not_called()
+
+    def test_news_test_endpoints(self):
+        with patch.object(
+            web_server, "test_news_provider", return_value={"ok": True, "message": "已获取 3 条", "count": 3}
+        ) as provider:
+            response = self.client.post("/api/news/test", json={"provider": "yahoo", "symbol": "NVDA"})
+        self.assertTrue(response.json()["ok"])
+        provider.assert_called_once_with("yahoo", "NVDA")
+        with patch.object(
+            web_server, "test_social_provider", return_value={"ok": False, "message": "未配置", "count": 0}
+        ):
+            response = self.client.post("/api/news/test", json={"provider": "reddit"})
+        self.assertFalse(response.json()["ok"])
+        self.assertEqual(self.client.post("/api/news/test", json={"provider": "unknown"}).status_code, 422)
+
+    def test_news_test_llm_probe(self):
+        cfg = {"provider": "openai", "api_key": "k", "model": "m", "is_local_agent": False}
+
+        async def fake_summarize(items, complete, *, model_key, max_items, cache_path):
+            items[0]["zh_headline"] = "英伟达超预期"
+            items[0]["llm_label"] = "利好"
+            return {"updated": 1, "cached": 0, "failed": 0, "error": ""}
+
+        with patch.object(web_server, "_news_llm_cfg", return_value=cfg), patch.object(
+            web_server, "summarize_news", AsyncMock(side_effect=fake_summarize)
+        ):
+            response = self.client.post("/api/news/test", json={"provider": "llm", "symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["ok"])
+        self.assertEqual(response.json()["count"], 1)
+
+    def test_auto_summary_never_blocks_request_with_llm(self):
+        env = {
+            "NEWS_LLM_SUMMARY": "true",
+            "NEWS_LLM_PROVIDER": "openai",
+            "NEWS_LLM_API_KEY": "k",
+            "NEWS_LLM_MODEL": "gpt-4o-mini",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=_news_payload()
+        ), patch.object(web_server, "apply_cached_summaries", return_value=0) as apply_cached, patch.object(
+            web_server, "_schedule_news_summary"
+        ) as schedule, patch.object(web_server, "summarize_news") as summarize:
+            response = self.client.get("/api/news", params={"symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        apply_cached.assert_called_once()
+        schedule.assert_called_once()
+        summarize.assert_not_called()
+
+
+class CopilotNewsIntentTests(unittest.TestCase):
+    def setUp(self):
+        market_data.clear_ohlcv_cache()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(web_server, "ENV_PATH", directory / ".env"))
+        self.enterContext(patch.object(web_server, "CHAT_SESSIONS_PATH", directory / "sessions.json"))
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.client = TestClient(web_server.app)
+        self.addCleanup(self.client.close)
+
+    def _chat(self):
+        return self.client.post(
+            "/api/agent/chat",
+            json={"message": "NVDA 为什么跌", "symbol": "NVDA", "trading_date": "2026-12-10"},
+        )
+
+    def test_news_intent_streams_news_and_sentiment(self):
+        with patch.object(web_server, "analyze_symbol", return_value={}), patch.object(
+            web_server, "format_analysis_markdown", return_value="规则报告"
+        ), patch.object(web_server, "_agent_price_context", return_value={}), patch.object(
+            web_server, "_is_llm_ready", return_value=False
+        ), patch.object(web_server, "fetch_news", return_value=_news_payload()) as news_fetch, patch.object(
+            web_server, "fetch_social", return_value=_social_payload()
+        ) as social_fetch:
+            response = self._chat()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("拉取 NVDA 近 3 日新闻", response.text)
+        self.assertIn("NVIDIA plunges after guidance cut", response.text)
+        self.assertIn("情绪指数（参考）", response.text)
+        news_fetch.assert_called_once_with("NVDA", 3, 12)
+        social_fetch.assert_called_once_with("NVDA")
+
+    def test_non_news_question_does_not_fetch_news(self):
+        with patch.object(web_server, "analyze_symbol", return_value={}), patch.object(
+            web_server, "format_analysis_markdown", return_value="规则报告"
+        ), patch.object(web_server, "_agent_price_context", return_value={}), patch.object(
+            web_server, "_is_llm_ready", return_value=False
+        ), patch.object(web_server, "fetch_news") as news_fetch, patch.object(
+            web_server, "fetch_social"
+        ) as social_fetch:
+            response = self.client.post(
+                "/api/agent/chat",
+                json={"message": "AAPL 今日怎么看", "symbol": "AAPL", "trading_date": "2026-12-10"},
+            )
+        self.assertEqual(response.status_code, 200)
+        news_fetch.assert_not_called()
+        social_fetch.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

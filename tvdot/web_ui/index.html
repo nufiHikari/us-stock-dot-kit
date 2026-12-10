@@ -134,6 +134,7 @@
               <button type="button" class="dock-tab" data-tab="backtest">策略回测</button>
               <button type="button" class="dock-tab" data-tab="alerts">定时预警</button>
               <button type="button" class="dock-tab" data-tab="watchlist">自选股 <span id="watchlist-count-badge" class="dock-count">0</span></button>
+              <button type="button" class="dock-tab" data-tab="news">新闻资讯 <span id="news-count-badge" class="dock-count">0</span></button>
               <button type="button" class="dock-tab" data-tab="matrix">指标明细</button>
             </div>
             <div class="dock-actions">
@@ -288,7 +289,39 @@
               </div>
             </div>
 
-            <!-- Tab 6: Indicator Matrix -->
+            <!-- Tab 6: News, Filings and Reddit Sentiment -->
+            <div id="tab-news" class="dock-panel">
+              <div class="tool-toolbar news-toolbar">
+                <div class="news-subtabs">
+                  <button id="news-sub-news" type="button" class="news-subtab active" data-news-sub="news">新闻</button>
+                  <button id="news-sub-filings" type="button" class="news-subtab" data-news-sub="filings">公告</button>
+                  <button id="news-sub-social" type="button" class="news-subtab" data-news-sub="social">Reddit 舆情</button>
+                </div>
+                <select id="news-source-filter" class="news-filter" aria-label="来源过滤" multiple title="来源多选过滤（Ctrl/⌘ 多选）"></select>
+                <select id="news-tag-filter" class="news-filter" aria-label="标签过滤">
+                  <option value="">全部标签</option>
+                  <option value="earnings">财报</option>
+                  <option value="guidance">指引</option>
+                  <option value="analyst">评级</option>
+                  <option value="mna">并购</option>
+                  <option value="legal">诉讼</option>
+                  <option value="product">产品</option>
+                  <option value="insider">内部人</option>
+                  <option value="capital">资本运作</option>
+                  <option value="filing">公告</option>
+                </select>
+                <button id="news-refresh-btn" type="button" class="btn btn-ghost">↻ 刷新</button>
+                <button id="news-zh-btn" type="button" class="btn btn-primary" disabled title="请先在「新闻与舆情」设置中配置可用大模型">生成中文摘要</button>
+                <span id="news-status" class="tool-status-inline">等待加载...</span>
+              </div>
+              <div id="news-social-metrics" class="social-metrics hidden"></div>
+              <div id="news-list-wrap" class="news-list-wrap">
+                <div class="empty-hint">切换标的或点击刷新加载新闻、公告与 Reddit 舆情...</div>
+              </div>
+              <div id="news-source-status" class="news-source-status"></div>
+            </div>
+
+            <!-- Tab 7: Indicator Matrix -->
             <div id="tab-matrix" class="dock-panel">
               <div id="matrix-table-wrap" class="table-wrap"></div>
             </div>
@@ -316,6 +349,39 @@
 
           <div id="brief-narrative" class="brief-narrative">
             正在拉取多周期共振数据与结构位阶...
+          </div>
+
+          <div id="sentiment-card" class="sent-card">
+            <div class="sent-card-head">
+              <strong>情绪指数（参考）</strong>
+              <span class="sent-card-note">不计入综合评分</span>
+            </div>
+            <div id="sent-summary" class="sent-summary">样本不足</div>
+            <div class="sent-row">
+              <span class="sent-row-label">新闻</span>
+              <div id="sent-bar" class="sent-bar">
+                <div id="sent-bar-news" class="sent-bar-fill neutral" style="width:50%"></div>
+              </div>
+              <span id="sent-news-val" class="sent-row-val">--</span>
+            </div>
+            <div class="sent-row">
+              <span class="sent-row-label">社交</span>
+              <div class="sent-bar">
+                <div id="sent-bar-social" class="sent-bar-fill neutral" style="width:50%"></div>
+              </div>
+              <span id="sent-social-val" class="sent-row-val">--</span>
+            </div>
+            <div id="sent-disclaimer" class="sent-disclaimer">情绪指数仅供参考，不计入技术综合评分，不构成投资建议。</div>
+          </div>
+
+          <div id="news-brief-card" class="news-brief-card">
+            <div class="news-brief-head">
+              <strong>最新要闻</strong>
+              <button id="news-brief-more" type="button" class="link-btn">更多</button>
+            </div>
+            <div id="news-brief-list" class="news-brief-list">
+              <div class="empty-hint">暂无要闻</div>
+            </div>
           </div>
 
           <div class="plan-header">
@@ -405,6 +471,7 @@
         <div class="modal-tabs">
           <button type="button" class="modal-tab-btn active" data-modal-tab="llm">AI 模型配置</button>
           <button type="button" class="modal-tab-btn" data-modal-tab="datasource">行情数据源 (Alpaca)</button>
+          <button type="button" class="modal-tab-btn" data-modal-tab="news">新闻与舆情</button>
           <button type="button" class="modal-tab-btn" data-modal-tab="moomoo">Moomoo OpenD</button>
         </div>
         <button id="modal-close-btn" type="button" class="tb-btn">关闭</button>
@@ -557,6 +624,157 @@
           <button id="ds-test-btn" type="button" class="btn btn-ghost">测试 Alpaca 连接</button>
           <button id="ds-clear-btn" type="button" class="btn btn-ghost">清除 Alpaca Key</button>
           <button type="submit" class="btn btn-primary">保存数据源设置</button>
+        </div>
+      </form>
+
+      <form id="news-config-form" class="modal-body hidden">
+        <div class="ds-note">
+          新闻与社交舆情只读取官方公开接口与 RSS，仅保存标题、源自带摘要、链接与元数据，不抓取正文；
+          遇到 401/403/429 或验证页会直接标记该源不可用，不重试、不绕过访问控制。情绪指数仅作参考，不计入技术综合评分。
+        </div>
+
+        <section class="news-config-section">
+          <h4 class="sub-heading">新闻源</h4>
+          <div class="news-config-checks">
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="yahoo" /> Yahoo Finance（免费）</label>
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="alpaca" /> Alpaca News（复用行情 Key）</label>
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="finnhub" /> Finnhub（需 Key）</label>
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="google" /> Google News RSS（免费）</label>
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="sec" /> SEC EDGAR 公告（免费）</label>
+          </div>
+          <div class="news-config-grid">
+            <label>
+              <span>Finnhub API Key</span>
+              <input id="news-finnhub-key" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>SEC User-Agent（建议含邮箱）</span>
+              <input id="news-sec-ua" type="text" placeholder="us-stock-dot-kit/0.1 your@email.com" />
+            </label>
+            <label>
+              <span>默认回看天数 (1-30)</span>
+              <input id="news-default-days" type="number" min="1" max="30" step="1" />
+            </label>
+            <label>
+              <span>合并后最多条数 (1-100)</span>
+              <input id="news-default-limit" type="number" min="1" max="100" step="1" />
+            </label>
+            <label class="cfg-checkbox">
+              <input id="news-google-zh" type="checkbox" />
+              <span>额外抓取 Google News 中文结果</span>
+            </label>
+          </div>
+          <div class="news-test-row">
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="yahoo">测试 Yahoo</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="alpaca">测试 Alpaca</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="finnhub">测试 Finnhub</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="google">测试 Google</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="sec">测试 SEC</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="reddit">测试 Reddit</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="llm">测试摘要模型</button>
+          </div>
+        </section>
+
+        <section class="news-config-section">
+          <h4 class="sub-heading">Reddit 社交舆情</h4>
+          <div class="ds-note">
+            在
+            <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener noreferrer">reddit.com/prefs/apps</a>
+            创建 <strong>script</strong> 类型应用获取 Client ID / Secret；未配置时 Reddit 功能自动隐藏且不报错。
+            本工具不会爬取 X/Twitter，也不会绕过任何访问验证。
+          </div>
+          <div class="news-config-grid">
+            <label>
+              <span>Reddit Client ID</span>
+              <input id="news-reddit-id" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>Reddit Client Secret</span>
+              <input id="news-reddit-secret" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>Reddit User-Agent</span>
+              <input id="news-reddit-ua" type="text" placeholder="linux:us-stock-dot-kit:0.1 (by /u/unknown)" />
+            </label>
+            <label>
+              <span>搜索板块（逗号分隔）</span>
+              <input id="news-reddit-subs" type="text" placeholder="wallstreetbets,stocks,investing" />
+            </label>
+            <label>
+              <span>最低赞数（降噪）</span>
+              <input id="news-social-min-score" type="number" min="0" step="1" />
+            </label>
+          </div>
+          <div class="news-config-checks">
+            <label class="cfg-checkbox"><input id="news-social-off" type="checkbox" /> 关闭社交舆情（SOCIAL_SOURCES=off）</label>
+          </div>
+        </section>
+
+        <section class="news-config-section news-placeholder-section">
+          <h4 class="sub-heading">后续支持（需官方 API 授权）</h4>
+          <div class="news-config-grid">
+            <label>
+              <span>X API v2</span>
+              <input type="text" value="后续支持（X_BEARER_TOKEN）" disabled readonly />
+            </label>
+            <label>
+              <span>xAI</span>
+              <input type="text" value="后续支持（XAI_API_KEY）" disabled readonly />
+            </label>
+            <label>
+              <span>StockTwits</span>
+              <input type="text" value="后续支持（STOCKTWITS_ACCESS_TOKEN）" disabled readonly />
+            </label>
+          </div>
+        </section>
+
+        <section class="news-config-section">
+          <h4 class="sub-heading">中文摘要与情绪引擎</h4>
+          <div class="news-config-checks">
+            <label class="cfg-checkbox"><input id="news-auto-summary" type="checkbox" /> 拉取新闻后自动在后台生成中文摘要</label>
+          </div>
+          <div class="news-config-grid">
+            <label>
+              <span>情绪引擎</span>
+              <select id="news-sentiment-engine">
+                <option value="lexicon">词典（lexicon）</option>
+                <option value="llm">LLM 标签优先（llm）</option>
+              </select>
+            </label>
+            <label>
+              <span>摘要模型提供商</span>
+              <select id="news-llm-provider">
+                <option value="">复用 AI 模型配置</option>
+                <option value="openai">OpenAI / 兼容接口</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="codex">Codex (本机 CLI)</option>
+                <option value="antigravity">Antigravity (本机 CLI)</option>
+              </select>
+            </label>
+            <label>
+              <span>模型名</span>
+              <input id="news-llm-model" type="text" placeholder="留空复用 AI 模型或该提供商默认" />
+            </label>
+            <label>
+              <span>API Key</span>
+              <input id="news-llm-key" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>Base URL</span>
+              <input id="news-llm-base-url" type="text" placeholder="留空复用 AI 模型配置（同提供商时）" />
+            </label>
+            <label>
+              <span>单次摘要最多条数 (1-100)</span>
+              <input id="news-llm-max-items" type="number" min="1" max="100" step="1" />
+            </label>
+          </div>
+        </section>
+
+        <div id="news-config-feedback" class="cfg-feedback" role="status"></div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary">保存新闻与舆情设置</button>
         </div>
       </form>
 

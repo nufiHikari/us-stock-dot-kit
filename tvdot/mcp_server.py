@@ -22,7 +22,10 @@ from tvdot.chart import render_lightweight_html, render_png_chart
 from tvdot.indicators import compute_signal_summary
 from tvdot.market_data import fetch_ohlcv
 from tvdot.moomoo_sync import fetch_moomoo_watchlist, get_moomoo_settings
+from tvdot.news import fetch_news, format_news_markdown
 from tvdot.screener import format_screen_markdown, screen_us_stocks
+from tvdot.sentiment import build_sentiment_index
+from tvdot.social import fetch_social, format_social_markdown
 from tvdot.watchlist import (
     format_watchlist_markdown,
     get_watchlist_snapshot,
@@ -150,6 +153,49 @@ def us_stock_watchlist(action: str = "list", group: str = "") -> str:
         return "未知 action，仅支持 `list` 或 `sync`。"
     snapshot = get_watchlist_snapshot(group=group.strip() or None)
     return format_watchlist_markdown(snapshot, group.strip() or None)
+
+
+@mcp.tool()
+def us_stock_news(symbol: str, days: int = 7, limit: int = 20) -> str:
+    """Aggregate recent Yahoo/Alpaca/Finnhub/Google News/SEC filings for a US stock (no LLM calls)."""
+    result = fetch_news(symbol, days, limit)
+    markdown = format_news_markdown(result)
+    return markdown + "\n\n```json\n" + json.dumps(result, ensure_ascii=False, indent=2) + "\n```"
+
+
+@mcp.tool()
+def us_stock_social(symbol: str) -> str:
+    """Aggregate Reddit posts and social metrics for a US stock (requires Reddit OAuth credentials)."""
+    result = fetch_social(symbol)
+    markdown = format_social_markdown(result)
+    return markdown + "\n\n```json\n" + json.dumps(result, ensure_ascii=False, indent=2) + "\n```"
+
+
+@mcp.tool()
+def us_stock_sentiment(symbol: str) -> str:
+    """Return the independent news + Reddit sentiment index (reference only, never part of the technical score)."""
+    news_result = fetch_news(symbol, 7, 50)
+    social_result = fetch_social(symbol)
+    index = build_sentiment_index(
+        news_result.get("items") or [],
+        social_result.get("posts") or [],
+        social_result.get("metrics"),
+    )
+    value = index.get("value")
+    display = f"{value} / 100（{index.get('label')}）" if value is not None else "样本不足"
+    lines = [
+        f"## {symbol.upper()} 情绪指数（参考）",
+        "",
+        f"- 综合：{display}",
+        f"- 新闻子指数：{index['news']['value'] if index['news']['value'] is not None else '样本不足'}（样本 {index['news']['count']}）",
+        f"- 社交子指数：{index['social']['value'] if index['social']['value'] is not None else '样本不足'}（样本 {index['social']['count']}）",
+        f"> {index.get('disclaimer')}",
+        "",
+        "```json",
+        json.dumps({"symbol": symbol.upper(), "sentiment_index": index}, ensure_ascii=False, indent=2),
+        "```",
+    ]
+    return "\n".join(lines)
 
 
 def _wrap_bearer_auth(app, token: str):

@@ -37,6 +37,9 @@ tvdot --help
 - `tvdot backtest`：运行策略回测与参数寻优
 - `tvdot analyze`：生成周线/日线/小时线多周期共振简报
 - `tvdot watchlist groups|sync|list|import`：同步 / 查看 / 手动导入 Moomoo 自选股
+- `tvdot news SYMBOL`：聚合 Yahoo / Alpaca / Finnhub / Google News / SEC 新闻与公告（`--zh` 可调用大模型生成中文摘要）
+- `tvdot social SYMBOL`：读取 Reddit 社交舆情热帖与提及指标
+- `tvdot sentiment SYMBOL`：输出独立情绪指数（仅供参考，不计入技术评分）
 - `python -m tvdot.mcp_server`：部署为远程 HTTPS MCP 服务接入 ChatGPT Custom Connector
 
 ### Moomoo 自选股同步（可选、单向只读）
@@ -90,5 +93,63 @@ tvdot indicators SPY --interval 15m --source auto --prepost --json
 ```
 
 未安装 SDK 或 OpenD 未启动时，上述配置不会阻塞 Web / CLI / MCP，系统会按路由矩阵自动使用 Alpaca 或 Yahoo Finance。
+
+## 三、新闻资讯与社交舆情
+
+Web 底部 Dock 新增「新闻资讯」Tab（新闻 / 公告 / Reddit 舆情），右侧 HUD 新增「情绪指数（参考）」与「最新要闻」卡片；CLI、MCP 与 AI Copilot 共用同一套数据与格式。
+
+### 数据源
+
+| 来源 | 配置 | 说明 |
+| :--- | :--- | :--- |
+| Yahoo Finance | 无需 Key | `yfinance.Ticker(symbol).news`，兼容新旧返回结构 |
+| Alpaca News | 复用 `ALPACA_API_KEY` / `ALPACA_API_SECRET` | 官方 News API，未配置时自动跳过 |
+| Finnhub | `FINNHUB_API_KEY` | 官方 company-news，内置 55 次/60 秒限频 |
+| Google News RSS | 无需 Key；`NEWS_GOOGLE_ZH=true` 额外抓中文 | RSS 解析，缓存至少 600 秒 |
+| SEC EDGAR | `SEC_USER_AGENT`（建议含邮箱） | 8-K/10-Q/10-K 等公告，8-K items 映射中文标题；未配置时使用默认 UA 并在 meta 提示 |
+
+新闻聚合只保存标题、源自带摘要、链接与元数据，**不抓取或存储文章正文**。所有请求遇到 `401/403/429` 或 Cloudflare/验证页会直接标记该源为 `unavailable`，**不重试、不伪造 UA、不绕过访问控制**；本期不实现 X/Twitter、StockTwits 与 xAI 适配器（设置页只展示「后续支持」占位）。
+
+### Reddit 社交舆情（可选）
+
+1. 打开 <https://www.reddit.com/prefs/apps> 创建 **script** 类型应用；
+2. 将 Client ID / Secret 填入 Web「设置 → 新闻与舆情」，或写入 `.env`：
+   `REDDIT_CLIENT_ID`、`REDDIT_CLIENT_SECRET`、`REDDIT_USER_AGENT`、`REDDIT_SUBREDDITS`、`SOCIAL_MIN_SCORE`；
+3. 未配置时 Reddit 功能自动隐藏并 `skipped`，不影响新闻、CLI 与 MCP。
+
+社交层使用官方 OAuth application-only token（缓存到过期前 60 秒）与 90 次/60 秒限频，并对 NSFW、置顶帖、AutoModerator、低赞、推广词、多 cashtag 帖子降噪；短代码（如 `AI`）只接受 `$AI` 或公司短名匹配。
+
+### 情绪指数（独立、仅供参考）
+
+`tvdot/sentiment.py` 使用金融英文词典 + 否定处理 + 24 小时半衰期时间衰减，分别计算新闻与社交子指数（0–100，50 为中性，有效样本少于 3 条显示「样本不足」）。`NEWS_SENTIMENT_ENGINE=llm` 时优先使用摘要模型给出的利好/中性/利空标签，缺失时逐条回退词典。
+
+> **情绪指数仅供参考，不计入技术综合评分，不构成投资建议。** 它不会影响 `compute_signal_summary` 的 `score`、选股排序、回测策略或预警规则；选股结果表也不包含情绪列。
+
+### 中文摘要（多模型）
+
+`tvdot/news_llm.py` 将未缓存新闻批量发送给摘要模型，要求只输出 JSON 数组，返回中文标题（≤40 字）、一句话摘要（≤60 字）与情绪标签。结果缓存于 `outputs/news_llm_cache.json`（原子写入、14 天过期、最多 3000 条）。模型提供商可独立于 Copilot 配置：
+
+```bash
+# .env 示例（留空 = 复用 LLM_PROVIDER / LLM_MODEL / LLM_API_KEY / LLM_BASE_URL）
+NEWS_SOURCES=yahoo,alpaca,finnhub,google,sec
+NEWS_DEFAULT_DAYS=7
+NEWS_DEFAULT_LIMIT=30
+NEWS_CACHE_TTL_SECONDS=300
+NEWS_GOOGLE_ZH=false
+FINNHUB_API_KEY=
+SEC_USER_AGENT=
+SOCIAL_SOURCES=reddit
+SOCIAL_MIN_SCORE=2
+SOCIAL_CACHE_TTL_SECONDS=900
+NEWS_SENTIMENT_ENGINE=lexicon
+NEWS_LLM_SUMMARY=false
+NEWS_LLM_PROVIDER=
+NEWS_LLM_MODEL=
+NEWS_LLM_API_KEY=
+NEWS_LLM_BASE_URL=
+NEWS_LLM_MAX_ITEMS=20
+```
+
+Web 端「新闻资讯」Tab 支持来源/标签过滤、公告子页、Reddit 指标条与热帖、手动「生成中文摘要」（LLM 未就绪时按钮禁用）；新闻每 5 分钟自动刷新（页面隐藏时跳过），不随 K 线周期切换重复请求。Copilot 问「为什么涨/跌、新闻、舆情、情绪、财报」等会拉取近 3 日新闻、公告与 Reddit 舆情，并在离线规则模式下也输出新闻表格与情绪指数。
 
 更多关于 ChatGPT Dot 的配置说明请见 [`DOT_SETUP_PROMPT.md`](./DOT_SETUP_PROMPT.md) 与 [`SKILL.md`](./SKILL.md)。
