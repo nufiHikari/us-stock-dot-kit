@@ -27,6 +27,13 @@ from tvdot.news import fetch_news, format_news_markdown
 from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
 from tvdot.sentiment import build_sentiment_index
 from tvdot.social import fetch_social, format_social_markdown
+from tvdot.watchlist_monitor import (
+    DEFAULT_STATE_PATH,
+    DEFAULT_STRATEGY,
+    INTERVALS,
+    format_watchlist_monitor,
+    monitor_watchlist,
+)
 
 
 def _cmd_chart(args: argparse.Namespace) -> int:
@@ -360,6 +367,28 @@ def _cmd_sentiment(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_watchlist_monitor(args: argparse.Namespace) -> int:
+    try:
+        report = monitor_watchlist(
+            group=args.group,
+            strategy=args.strategy,
+            expr=args.expr,
+            interval=args.interval,
+            top=args.top,
+            cooldown_minutes=args.cooldown_minutes,
+            preview=args.preview,
+            state_path=args.state,
+        )
+    except (ValueError, SyntaxError) as exc:
+        print(f"筛选配置错误: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(sanitize_records([report])[0], ensure_ascii=False, indent=2))
+    else:
+        print(format_watchlist_monitor(report))
+    return int(report["status"] == "data_unavailable")
+
+
 def _cmd_alert(args: argparse.Namespace) -> int:
     sub = args.alert_cmd
     if sub == "init":
@@ -551,6 +580,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl_import.add_argument("--replace", action="store_true", help="Replace the target group")
     p_wl_import.add_argument("--json", action="store_true")
     p_wl_import.set_defaults(func=_cmd_watchlist)
+
+    p_wl_monitor = wl_sub.add_parser("monitor", help="Scan watchlists for new intraday alerts")
+    p_wl_monitor.add_argument("--group", default=watchlist_store.ALL_GROUPS)
+    p_wl_monitor.add_argument("--strategy", choices=STRATEGIES, default=DEFAULT_STRATEGY)
+    p_wl_monitor.add_argument("--expr", help="Additional filter expression; use --strategy all for expression only")
+    p_wl_monitor.add_argument("--interval", choices=INTERVALS, default="15m")
+    p_wl_monitor.add_argument("--top", type=int, default=10)
+    p_wl_monitor.add_argument("--cooldown-minutes", type=float, default=60)
+    p_wl_monitor.add_argument("--state", type=Path, default=DEFAULT_STATE_PATH)
+    p_wl_monitor.add_argument("--preview", action="store_true", help="Preview the latest session without updating state")
+    p_wl_monitor.add_argument("--json", action="store_true")
+    p_wl_monitor.set_defaults(func=_cmd_watchlist_monitor)
 
     # news
     p_news = sub.add_parser("news", help="Aggregate Yahoo/Alpaca/Finnhub/Google/SEC news for a US stock")

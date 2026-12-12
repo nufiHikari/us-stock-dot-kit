@@ -41,6 +41,10 @@ tvdot screen --universe us_top50 --expr "RSI < 35 and VOL_RATIO > 1.5 and CLOSE 
 ```
 Available strategies: `all`, `bullish_trend`, `oversold_bounce`, `bb_squeeze`, `volume_breakout`, `macd_golden_cross`, `supertrend_flip`, `high_momentum`.
 
+Scan the locally synced or imported self-selected stocks with `tvdot screen --universe watchlist` or `tvdot screen --universe "watchlist:<group>"`.
+
+For intraday watchlist push, schedule `tvdot watchlist monitor` during the US regular session and preserve the watchlist cache and monitor state between runs. It defaults to 15-minute bars, `volume_breakout`, all groups and a 60-minute cooldown. Use `--group` for a named group, `--strategy all --expr "RSI < 35 and VOL_RATIO > 1.5"` for an expression-only filter, and `--preview` for a dry run during setup. The scan guards US holidays and early closes and evaluates only completed bars. When output begins with `NO_WATCHLIST_ALERTS`, send no notification. For actual hits, deliver the report with bar time and data source. Treat `WATCHLIST_SCAN_FAILED` or any command error as a task error.
+
 ### 4. Scheduled Alerts (`tvdot alert`)
 Manage and evaluate alert rules (`alerts.json`) with cooldown deduplication (`alert_state.json`):
 ```bash

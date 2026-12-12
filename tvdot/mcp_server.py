@@ -31,6 +31,7 @@ from tvdot.watchlist import (
     get_watchlist_snapshot,
     save_synced_watchlist,
 )
+from tvdot.watchlist_monitor import DEFAULT_STRATEGY, format_watchlist_monitor, monitor_watchlist
 
 mcp = FastMCP("us-stock-dot-kit", stateless_http=True)
 
@@ -98,6 +99,24 @@ def us_stock_check_alerts(config_path: str = "alerts.json", force: bool = False)
     """Check configured US stock price and indicator alert rules with cooldown deduplication."""
     report = check_alerts(config_path=config_path, state_path="alert_state.json", force=force)
     return format_alerts_markdown(report)
+
+
+@mcp.tool()
+def us_stock_watchlist_monitor(
+    group: str = "ALL",
+    strategy: str = DEFAULT_STRATEGY,
+    expr: str = "",
+    interval: str = "15m",
+    top: int = 10,
+    cooldown_minutes: float = 60,
+    preview: bool = False,
+) -> str:
+    """Screen a watchlist for new intraday hits. Skip delivery on NO_WATCHLIST_ALERTS."""
+    report = monitor_watchlist(
+        group=group, strategy=strategy, expr=expr, interval=interval,
+        top=top, cooldown_minutes=cooldown_minutes, preview=preview,
+    )
+    return format_watchlist_monitor(report)
 
 
 @mcp.tool()

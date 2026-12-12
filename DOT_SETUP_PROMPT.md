@@ -2,6 +2,23 @@
 
 本指南提供可以直接复制发给 **ChatGPT Dot** 的提示词，帮你把 `us-stock-dot-kit`（美股 TradingView 替代套件）部署到 Dot 的云端电脑中，并配置定时预警和日常看盘指令。
 
+## 给已部署的项目添加自选股盘中推送
+
+把更新后的项目代码同步到 Dot 的现有部署目录，再把下面这段发给 Dot。也可以把命令中的参数改成你自己的分组和策略。
+
+```text
+请在现有 us-stock-dot-kit 部署目录重新安装更新后的版本（pip install -e . 或沿用现有 uv 环境），并设置一个独立的「美股自选股盘中筛选」定时任务。
+
+1. 先执行 tvdot watchlist list --group ALL，确认部署环境里有最新的自选股缓存。若为空，有已配置且可达的 Moomoo OpenD 就执行 tvdot watchlist sync，否则由我提供代码后用 tvdot watchlist import 导入。
+2. 执行 tvdot watchlist monitor --preview --json，检查 scanned、evaluated 和 alerts。预览可以用最近交易时段的行情。若 evaluated 为 0，请检查本轮状态和跳过原因。
+3. 按 America/New_York 时区，在每周一至周五 09:50、10:50、11:50、12:50、13:50、14:50、15:50 各执行一次 tvdot watchlist monitor。脚本会自行跳过休市和提前收盘后的运行。每次使用同一部署目录和同一份持久化的 outputs/watchlists.json、outputs/watchlist_monitor.sqlite3。
+4. 输出以 NO_WATCHLIST_ALERTS 开头时静默，不发空结果或运行完成消息。输出为命中报告时，在 Dot 推送报告，保留股票代码、筛选条件、K 线收盘价、美东时间、技术评分和行情来源。输出为 WATCHLIST_SCAN_FAILED 或命令报错时，记录为任务故障。
+```
+
+默认筛选所有分组的 15 分钟放量突破。指定分组可改用 `tvdot watchlist monitor --group "美股核心"`。自定义条件可改用 `tvdot watchlist monitor --group "美股核心" --strategy all --expr "RSI < 35 and VOL_RATIO > 1.5"`。添加或删除自选股后，在 Dot 的部署环境同步或更新缓存即可。
+
+如果 Dot 通过远程 MCP 使用项目，升级 MCP 服务后可以定时调用 `us_stock_watchlist_monitor`，首次测试传 `preview=true`，正式任务传 `preview=false`。在 MCP 服务侧持久化项目的 `outputs/` 目录。
+
 ---
 
 ## 第一步：上传并让 Dot 一键部署（复制发给你的 Dot）

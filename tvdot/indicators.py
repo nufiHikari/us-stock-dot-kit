@@ -457,9 +457,11 @@ def sanitize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{k: _sanitize_value(v) for k, v in row.items()} for row in records]
 
 
-def compute_signal_summary(df: pd.DataFrame, symbol: str) -> dict[str, Any]:
+def compute_signal_summary(
+    df: pd.DataFrame, symbol: str, *, indicators: pd.DataFrame | None = None
+) -> dict[str, Any]:
     """Produce composite -100..+100 technical score and structured signal notes."""
-    ind = compute_indicators(df)
+    ind = compute_indicators(df) if indicators is None else indicators
     if ind.empty:
         return {"symbol": symbol, "error": "No market data available"}
 

@@ -36,7 +36,7 @@ tvdot --help
 - `tvdot alert`：管理并检查 `alerts.json` 定时预警规则
 - `tvdot backtest`：运行策略回测与参数寻优
 - `tvdot analyze`：生成周线/日线/小时线多周期共振简报
-- `tvdot watchlist groups|sync|list|import`：同步 / 查看 / 手动导入 Moomoo 自选股
+- `tvdot watchlist groups|sync|list|import|monitor`：同步、管理和盘中筛选自选股
 - `tvdot news SYMBOL`：聚合 Yahoo / Alpaca / Finnhub / Google News / SEC 新闻与公告（`--zh` 可调用大模型生成中文摘要）
 - `tvdot social SYMBOL`：读取 Reddit 社交舆情热帖与提及指标
 - `tvdot sentiment SYMBOL`：输出独立情绪指数（仅供参考，不计入技术评分）
@@ -70,6 +70,26 @@ Web「设置 → Moomoo OpenD」提供零命令行 3 步向导：自动探测并
 `MOOMOO_HOST`（默认 `127.0.0.1`）、`MOOMOO_PORT`（默认 `11111`）、`MOOMOO_SDK`（`moomoo|auto|futu`）、`MOOMOO_GROUPS`（逗号分隔分组名，留空=全部）、`MOOMOO_US_ONLY`（默认 `true`）、`MOOMOO_EQUITIES_ONLY`（默认 `true`，仅保留正股与 ETF）、`MOOMOO_OPEND_PATH`（OpenD 可执行文件路径，留空自动探测）、`MOOMOO_OPEND_MODE`（默认 `gui`，可选 `gui|cli|auto`）、`MOOMOO_INCLUDE_SYSTEM_GROUPS`（默认 `false`，仅同步自定义分组 + 美股兜底；设为 `true` 才同步全部系统分组）、`MOOMOO_WATCHLIST_AUTO_SYNC`（默认 `true`，是否开启后台定时同步）、`MOOMOO_WATCHLIST_SYNC_INTERVAL_MINUTES`（默认 `15`，自动同步间隔分钟，安全限制在 `1..1440`）。
 
 同步结果写入 `outputs/watchlists.json`，Web 顶栏快切、底部「自选股」Dock、选股池 `watchlist` / `watchlist:<分组>`、AI Copilot 自选股意图与 MCP `us_stock_watchlist` 工具均读取该本地缓存。
+
+### 自选股盘中筛选与 Dot 推送
+
+```bash
+# 盘外也能预览最近可用交易时段，预览不占用推送冷却时间
+tvdot watchlist monitor --group "美股核心" --preview
+
+# 定时任务入口。筛选所有分组的美股和 ETF，默认用 15 分钟 K 线筛选放量突破
+tvdot watchlist monitor
+
+# 仅按自定义表达式筛选一个分组
+tvdot watchlist monitor --group "美股核心" --interval 15m \
+  --strategy all --expr "RSI < 35 and VOL_RATIO > 1.5"
+```
+
+每次扫描重新读取当前缓存。监控按纽约证券交易所日历处理节假日、提前收盘和夏令时，只检查当前常规交易时段内最近收完的 K 线。支持 `5m`、`15m`、`30m` 周期。指定预设策略和 `--expr` 时需同时满足两项。结果按技术评分排序，每轮最多推送 10 只，可用 `--top` 调整。
+
+同一分组、周期、筛选条件和标的共享去重记录。同一根 K 线只报一次，持续命中默认至少间隔 60 分钟，可用 `--cooldown-minutes` 调整。定时任务需要保留 `outputs/watchlists.json` 和 `outputs/watchlist_monitor.sqlite3`，并在后续运行读取同一份文件。CLI 可用 `--state` 指定持久化状态文件。批量行情沿用 Alpaca / Yahoo，数据可能延迟，推送中会显示来源与实际 K 线时间。
+
+按 [Dot 配置指南](./DOT_SETUP_PROMPT.md#给已部署的项目添加自选股盘中推送) 配置定时推送。空结果以 `NO_WATCHLIST_ALERTS` 开头，全部标的行情不可用时以 `WATCHLIST_SCAN_FAILED` 开头并返回非零退出码。远程 MCP 部署也可调用 `us_stock_watchlist_monitor`。
 
 ### Moomoo OpenD LV2 K 线数据源与实时推送（可选）
 

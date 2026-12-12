@@ -136,41 +136,71 @@ def _matches_strategy(ind: pd.DataFrame, summary: dict[str, Any], strategy: str)
     raise ValueError(f"Unknown strategy '{strategy}'. Available: {', '.join(STRATEGIES)}")
 
 
+_PRICE_FIELDS = ("Open", "High", "Low", "Close", "Volume")
+_SUMMARY_FIELDS = {
+    "CHANGE_PCT": "change_pct",
+    "SCORE": "score",
+    "RSI": "rsi14",
+    "MFI": "mfi14",
+    "WILLR": "willr14",
+    "MACD": "macd",
+    "MACD_SIGNAL": "macd_signal",
+    "MACD_HIST": "macd_hist",
+    "KDJ_K": "kdj_k",
+    "KDJ_D": "kdj_d",
+    "KDJ_J": "kdj_j",
+    "ADX": "adx14",
+    "ATR": "atr14",
+    "EMA9": "ema9",
+    "EMA20": "ema20",
+    "EMA50": "ema50",
+    "SMA200": "sma200",
+    "VWAP": "vwap",
+    "BB_UPPER": "bb_upper",
+    "BB_LOWER": "bb_lower",
+    "BB_POS": "bb_pos",
+    "BB_SQUEEZE": "bb_squeeze",
+    "SUPERTREND": "supertrend",
+    "VOL_RATIO": "vol_ratio",
+}
+
+
+def validate_screen_expr(expr: str) -> None:
+    """Check the entire expression, including branches evaluation can skip."""
+    names = {*_SUMMARY_FIELDS, *(field.upper() for field in _PRICE_FIELDS), "SUPERTREND_DIR"}
+    allowed = (
+        ast.Expression, ast.Constant, ast.Name, ast.Load, ast.BoolOp, ast.And, ast.Or,
+        ast.BinOp, ast.UnaryOp, ast.Compare, *_BIN_OPS, *_UNARY_OPS, *_CMP_OPS,
+    )
+    for node in ast.walk(ast.parse(expr.strip(), mode="eval")):
+        if not isinstance(node, allowed):
+            raise ValueError(f"Disallowed syntax in filter expression: {type(node).__name__}")
+        if isinstance(node, ast.Name) and node.id.upper() not in names:
+            raise ValueError(f"Unknown filter variable: {node.id}")
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float, bool)):
+            raise ValueError(f"Unsupported constant: {node.value!r}")
+
+
 def _build_env(ind: pd.DataFrame, summary: dict[str, Any]) -> dict[str, Any]:
     last = ind.iloc[-1]
-    env = {
-        "CLOSE": float(last["Close"]),
-        "OPEN": float(last["Open"]),
-        "HIGH": float(last["High"]),
-        "LOW": float(last["Low"]),
-        "VOLUME": float(last["Volume"]),
-        "CHANGE_PCT": summary.get("change_pct"),
-        "SCORE": summary.get("score"),
-        "RSI": summary.get("rsi14"),
-        "MFI": summary.get("mfi14"),
-        "WILLR": summary.get("willr14"),
-        "MACD": summary.get("macd"),
-        "MACD_SIGNAL": summary.get("macd_signal"),
-        "MACD_HIST": summary.get("macd_hist"),
-        "KDJ_K": summary.get("kdj_k"),
-        "KDJ_D": summary.get("kdj_d"),
-        "KDJ_J": summary.get("kdj_j"),
-        "ADX": summary.get("adx14"),
-        "ATR": summary.get("atr14"),
-        "EMA9": summary.get("ema9"),
-        "EMA20": summary.get("ema20"),
-        "EMA50": summary.get("ema50"),
-        "SMA200": summary.get("sma200"),
-        "VWAP": summary.get("vwap"),
-        "BB_UPPER": summary.get("bb_upper"),
-        "BB_LOWER": summary.get("bb_lower"),
-        "BB_POS": summary.get("bb_pos"),
-        "BB_SQUEEZE": summary.get("bb_squeeze"),
-        "SUPERTREND": summary.get("supertrend"),
+    return {
+        **{field.upper(): float(last[field]) for field in _PRICE_FIELDS},
+        **{name: summary.get(key) for name, key in _SUMMARY_FIELDS.items()},
         "SUPERTREND_DIR": int(last.get("SUPERTREND_DIR", 1)),
-        "VOL_RATIO": summary.get("vol_ratio"),
     }
-    return env
+
+
+def screen_bars(
+    df: pd.DataFrame, symbol: str, strategy: str, expr: str | None
+) -> dict[str, Any] | None:
+    """Apply the same strategy and expression filters to prefetched bars."""
+    ind = compute_indicators(df)
+    summary = compute_signal_summary(df, symbol, indicators=ind)
+    if strategy and not _matches_strategy(ind, summary, strategy):
+        return None
+    if expr and not safe_eval_expr(expr, _build_env(ind, summary)):
+        return None
+    return summary
 
 
 def _scan_one(symbol: str, period: str, interval: str, strategy: str, expr: str | None) -> dict[str, Any] | None:
@@ -178,17 +208,7 @@ def _scan_one(symbol: str, period: str, interval: str, strategy: str, expr: str 
         df = fetch_ohlcv(symbol, period=period, interval=interval, usage="batch")
         if df.empty or len(df) < 25:
             return None
-        ind = compute_indicators(df)
-        summary = compute_signal_summary(df, symbol)
-        if strategy and not _matches_strategy(ind, summary, strategy):
-            return None
-        if expr:
-            try:
-                if not safe_eval_expr(expr, _build_env(ind, summary)):
-                    return None
-            except ValueError:
-                return None
-        return summary
+        return screen_bars(df, symbol, strategy, expr)
     except Exception:
         return None
 
