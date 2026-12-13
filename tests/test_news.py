@@ -98,6 +98,8 @@ class NewsTestCase(unittest.TestCase):
     def setUp(self):
         market_data.clear_ohlcv_cache()
         news_mod._SHORT_NAME_CACHE.clear()
+        news_mod._NAME_LOOKUPS.clear()
+        news_mod._NAME_MISS_AT.clear()
 
 
 class YahooAdapterTests(NewsTestCase):
@@ -282,6 +284,24 @@ class GoogleAdapterTests(NewsTestCase):
         news_mod._SHORT_NAME_CACHE.clear()
         with patch.object(news_mod, "get_fundamentals", side_effect=RuntimeError("boom")):
             self.assertIsNone(news_mod._company_short_name("MSFT"))
+
+    def test_company_name_does_not_block_a_slow_lookup(self):
+        with (
+            patch.object(news_mod, "_company_short_name", side_effect=lambda _: time.sleep(30)),
+            patch.object(news_mod, "NAME_LOOKUP_BUDGET_SECONDS", 0.2),
+        ):
+            started = time.monotonic()
+            self.assertIsNone(news_mod._company_name("NVDA"))
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_company_name_miss_is_retried_after_cooldown(self):
+        with patch.object(news_mod, "_company_short_name", return_value=None):
+            self.assertIsNone(news_mod._company_name("NVDA"))
+        with (
+            patch.object(news_mod, "_company_short_name", return_value="NVIDIA"),
+            patch.object(news_mod, "NAME_RETRY_SECONDS", 0),
+        ):
+            self.assertEqual(news_mod._company_name("NVDA"), "NVIDIA")
 
 
 class SecAdapterTests(NewsTestCase):

@@ -110,6 +110,10 @@ _FINNHUB_LIMITER = _RateLimiter(55, 60.0)
 _SEC_LIMITER = _RateLimiter(10, 1.0)
 _SHORT_NAME_CACHE: dict[str, str | None] = {}
 _SHORT_NAME_LOCK = threading.Lock()
+NAME_LOOKUP_BUDGET_SECONDS = 4.0
+NAME_RETRY_SECONDS = 900.0
+_NAME_LOOKUPS: dict[str, concurrent.futures.Future[str | None]] = {}
+_NAME_MISS_AT: dict[str, float] = {}
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -473,8 +477,59 @@ def _fetch_finnhub(symbol: str, start: datetime, end: datetime, settings: dict[s
     return items
 
 
+def _company_name(symbol: str) -> str | None:
+    """Company short name for building queries, waiting at most a few seconds.
+
+    The name comes from a fundamentals lookup that is slow, or unreachable, on some
+    networks; a query must fall back to the ticker alone instead of blocking for it.
+    """
+    clean = _normalize_symbol(symbol)
+    if not clean:
+        return None
+    with _SHORT_NAME_LOCK:
+        if clean in _SHORT_NAME_CACHE:
+            cached = _SHORT_NAME_CACHE[clean]
+            if cached is not None:
+                return cached
+            # A miss is retried once the fundamentals cache behind it has expired.
+            if time.monotonic() - _NAME_MISS_AT.setdefault(clean, time.monotonic()) < NAME_RETRY_SECONDS:
+                return None
+            _SHORT_NAME_CACHE.pop(clean, None)
+            _NAME_MISS_AT.pop(clean, None)
+        future = _NAME_LOOKUPS.get(clean)
+        if future is None:
+            future = concurrent.futures.Future()
+            _NAME_LOOKUPS[clean] = future
+            threading.Thread(
+                target=_resolve_name, args=(clean, future), name=f"news-name-{clean}", daemon=True
+            ).start()
+    try:
+        name = future.result(timeout=NAME_LOOKUP_BUDGET_SECONDS)
+    except concurrent.futures.TimeoutError:
+        return None
+    except Exception:
+        name = None
+    with _SHORT_NAME_LOCK:
+        _NAME_LOOKUPS.pop(clean, None)
+    return name
+
+
+def _resolve_name(symbol: str, future: concurrent.futures.Future[str | None]) -> None:
+    try:
+        name = _company_short_name(symbol)
+    except Exception as exc:
+        future.set_exception(exc)
+        return
+    with _SHORT_NAME_LOCK:
+        if name is None:
+            _NAME_MISS_AT[symbol] = time.monotonic()
+        else:
+            _NAME_MISS_AT.pop(symbol, None)
+    future.set_result(name)
+
+
 def _google_query(symbol: str, days: int) -> str:
-    short_name = _company_short_name(symbol)
+    short_name = _company_name(symbol)
     if short_name:
         return f'("{symbol}" OR "{short_name}") stock when:{days}d'
     return f'"{symbol}" stock when:{days}d'
@@ -534,7 +589,8 @@ def _fetch_google(symbol: str, start: datetime, end: datetime, settings: dict[st
     days = _clamp_int(round((end - start).total_seconds() / 86400), 7, 1, 30)
     query = _google_query(symbol, days)
     items: list[dict[str, Any]] = []
-    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+    # Stays under SOURCE_TIMEOUT_SECONDS together with the name lookup budget.
+    with httpx.Client(timeout=8.0, follow_redirects=True) as client:
         items.extend(
             _google_items(
                 client, query, symbol=symbol, lang="en", hl="en-US", gl="US", ceid="US:en",
