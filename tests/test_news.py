@@ -694,6 +694,118 @@ class NewsApiTests(unittest.TestCase):
         self.assertIn("disclaimer", body["sentiment_index"])
         self.assertEqual(self.client.get("/api/sentiment", params={"symbol": "$$$"}).status_code, 422)
 
+    def test_sentiment_endpoint_uses_cached_llm_labels_for_chinese_items(self):
+        zh_items = [
+            _raw_item(
+                id=f"shuji:{index}",
+                symbol="NVDA",
+                headline="英伟达财报超预期",
+                published_at=_iso(_utc_now() - timedelta(hours=index)),
+                lang="zh",
+                sentiment=None,
+                sentiment_label=None,
+            )
+            for index in range(3)
+        ]
+        payload = {"symbol": "NVDA", "items": zh_items, "meta": {"sources": {}}}
+
+        def fake_apply(items, *, model_key, cache_path=None):
+            for item in items:
+                item["llm_label"] = "利好"
+            return len(items)
+
+        env = {
+            "NEWS_SENTIMENT_ENGINE": "llm",
+            "NEWS_LLM_PROVIDER": "openai",
+            "NEWS_LLM_API_KEY": "k",
+            "NEWS_LLM_MODEL": "m",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=payload
+        ), patch.object(
+            web_server, "fetch_social", return_value=_social_payload()
+        ), patch.object(
+            web_server, "apply_cached_summaries", side_effect=fake_apply
+        ) as apply_cached:
+            body = self.client.get("/api/sentiment", params={"symbol": "NVDA"}).json()
+        index = body["sentiment_index"]
+        self.assertEqual(index["engine"], "llm")
+        self.assertEqual(index["news"]["count"], 3)
+        self.assertEqual(index["news"]["bullish"], 3)
+        apply_cached.assert_called_once()
+
+    def test_sentiment_endpoint_lexicon_excludes_chinese_items(self):
+        zh_items = [
+            _raw_item(
+                id=f"shuji:{index}",
+                symbol="NVDA",
+                headline="英伟达财报超预期",
+                published_at=_iso(_utc_now() - timedelta(hours=index)),
+                lang="zh",
+                sentiment=None,
+                sentiment_label=None,
+            )
+            for index in range(3)
+        ]
+        payload = {"symbol": "NVDA", "items": zh_items, "meta": {"sources": {}}}
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            web_server, "fetch_news", return_value=payload
+        ), patch.object(
+            web_server, "fetch_social", return_value={"symbol": "NVDA", "posts": [], "metrics": {}}
+        ):
+            body = self.client.get("/api/sentiment", params={"symbol": "NVDA"}).json()
+        index = body["sentiment_index"]
+        self.assertEqual(index["engine"], "lexicon")
+        self.assertEqual(index["news"]["count"], 0)
+        self.assertIsNone(index["value"])
+
+    def test_news_endpoint_shows_llm_labels_when_engine_is_llm(self):
+        payload = _news_payload()
+
+        def fake_apply(items, *, model_key, cache_path=None):
+            items[0]["llm_label"] = "利空"
+            return 1
+
+        env = {
+            "NEWS_SENTIMENT_ENGINE": "llm",
+            "NEWS_LLM_PROVIDER": "openai",
+            "NEWS_LLM_API_KEY": "k",
+            "NEWS_LLM_MODEL": "m",
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=payload
+        ), patch.object(web_server, "apply_cached_summaries", side_effect=fake_apply):
+            body = self.client.get("/api/news", params={"symbol": "NVDA"}).json()
+        self.assertEqual(body["items"][0]["sentiment_label"], "利空")
+        self.assertEqual(body["items"][0]["sentiment"], -0.6)
+        self.assertIsNone(body["items"][1]["sentiment_label"])
+
+    def test_news_endpoint_keeps_lexicon_labels_by_default(self):
+        payload = _news_payload()
+
+        def fake_apply(items, *, model_key, cache_path=None):
+            items[0]["llm_label"] = "利空"
+            return 1
+
+        env = {"NEWS_LLM_PROVIDER": "openai", "NEWS_LLM_API_KEY": "k", "NEWS_LLM_MODEL": "m"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=payload
+        ), patch.object(web_server, "apply_cached_summaries", side_effect=fake_apply):
+            body = self.client.get("/api/news", params={"symbol": "NVDA"}).json()
+        self.assertNotEqual(body["items"][0]["sentiment_label"], "利空")
+
+    def test_news_endpoint_applies_cached_summaries_without_auto_summary(self):
+        env = {"NEWS_LLM_PROVIDER": "openai", "NEWS_LLM_API_KEY": "k", "NEWS_LLM_MODEL": "gpt-4o-mini"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=_news_payload()
+        ), patch.object(web_server, "apply_cached_summaries", return_value=0) as apply_cached, patch.object(
+            web_server, "_schedule_news_summary"
+        ) as schedule:
+            response = self.client.get("/api/news", params={"symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        apply_cached.assert_called_once()
+        schedule.assert_not_called()
+
     def test_config_masks_keys_and_configured_flags(self):
         env = {
             "FINNHUB_API_KEY": "abcdef123456",

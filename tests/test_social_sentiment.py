@@ -252,6 +252,18 @@ class SentimentIndexTests(unittest.TestCase):
         self.assertEqual(result["news"]["value"], 50)
         self.assertEqual(result["engine"], "lexicon")
 
+    def test_apply_llm_labels_aligns_displayed_fields(self):
+        items = [
+            _news("neutral text", sentiment=0.0, llm_label="利好"),
+            _news("neutral text", sentiment=0.0, llm_label="胡编"),
+            _news("neutral text", sentiment=0.0),
+        ]
+        self.assertEqual(sentiment_mod.apply_llm_labels(items), 1)
+        self.assertEqual(items[0]["sentiment_label"], "利好")
+        self.assertEqual(items[0]["sentiment"], 0.6)
+        self.assertEqual(items[1]["sentiment_label"], "中性")
+        self.assertEqual(items[2]["sentiment_label"], "中性")
+
     def test_no_score_key_anywhere(self):
         result = sentiment_mod.build_sentiment_index(
             [_news("strong")], [_post("moon")], None

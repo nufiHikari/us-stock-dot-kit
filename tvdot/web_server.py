@@ -87,7 +87,7 @@ from tvdot.news_llm import (
     get_news_llm_settings,
     summarize_news,
 )
-from tvdot.sentiment import build_sentiment_index
+from tvdot.sentiment import apply_llm_labels, build_sentiment_index
 from tvdot.social import (
     fetch_social,
     format_social_markdown,
@@ -2231,6 +2231,23 @@ def _news_model_key(cfg: dict[str, Any]) -> str:
     return f"{cfg['provider']}:{cfg['model']}"
 
 
+def _apply_news_llm_cache(items: list[dict[str, Any]], cfg: dict[str, Any] | None = None) -> int:
+    """Apply cached Chinese summaries / LLM labels. Never calls a model.
+
+    The cache is read-through: an entry that exists is always applied, so manually
+    generated summaries and labels survive reloads whether or not NEWS_LLM_SUMMARY
+    (which only controls *generating* summaries) is enabled.
+    """
+    cfg = cfg or _news_llm_cfg()
+    if not items or not _is_llm_ready(cfg):
+        return 0
+    return apply_cached_summaries(
+        items,
+        model_key=_news_model_key(cfg),
+        cache_path=OUTPUTS_DIR / "news_llm_cache.json",
+    )
+
+
 def _schedule_news_summary(symbol: str, items: list[dict[str, Any]], cfg: dict[str, Any]) -> None:
     existing = _NEWS_SUMMARY_TASKS.get(symbol)
     if existing is not None and not existing.done():
@@ -2270,14 +2287,12 @@ async def api_news(
     )
     news_settings = get_news_settings()
     cfg = _news_llm_cfg()
-    if news_settings["llm_summary"] and _is_llm_ready(cfg):
-        await asyncio.to_thread(
-            apply_cached_summaries,
-            result["items"],
-            model_key=_news_model_key(cfg),
-            cache_path=OUTPUTS_DIR / "news_llm_cache.json",
-        )
-        _schedule_news_summary(clean_symbol, result["items"], cfg)
+    if _is_llm_ready(cfg):
+        await asyncio.to_thread(_apply_news_llm_cache, result["items"], cfg)
+        if news_settings["sentiment_engine"] == "llm":
+            apply_llm_labels(result["items"])
+        if news_settings["llm_summary"]:
+            _schedule_news_summary(clean_symbol, result["items"], cfg)
     return result
 
 
@@ -2310,6 +2325,8 @@ async def api_news_summarize(payload: NewsSummarizeRequest):
             max_items=get_news_llm_settings()["max_items"],
             cache_path=OUTPUTS_DIR / "news_llm_cache.json",
         )
+        if get_news_settings()["sentiment_engine"] == "llm":
+            apply_llm_labels(items)
         return {
             "ok": True,
             "symbol": clean_symbol,
@@ -2355,11 +2372,15 @@ async def api_sentiment(symbol: str = Query(...), refresh: bool = Query(False)):
     except Exception:
         social_posts = []
         social_metrics = None
+    engine = get_news_settings()["sentiment_engine"]
+    if engine == "llm":
+        # Cached labels are what makes Chinese items scoreable; this never calls a model.
+        await asyncio.to_thread(_apply_news_llm_cache, news_items)
     index = build_sentiment_index(
         news_items,
         social_posts,
         social_metrics,
-        engine=get_news_settings()["sentiment_engine"],
+        engine=engine,
     )
     return {"symbol": clean_symbol, "sentiment_index": index}
 

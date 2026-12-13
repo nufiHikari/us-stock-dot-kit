@@ -1156,8 +1156,8 @@
   }
 
   function newsSentimentDot(label) {
-    const tone = label === "利好" ? "bull" : label === "利空" ? "bear" : "neutral";
-    return `<span class="sent-dot ${tone}" title="${escapeHtml(label || "中性")}"></span>`;
+    const tone = label === "利好" ? "bull" : label === "利空" ? "bear" : label === "中性" ? "neutral" : "unscored";
+    return `<span class="sent-dot ${tone}" title="${escapeHtml(label || "未评分")}"></span>`;
   }
 
   function newsItemHtml(item) {
@@ -1180,7 +1180,7 @@
         <div class="news-meta">
           ${relativeTimeHtml(item.published_at)} · ${escapeHtml(item.source || "-")} ·
           <span class="news-provider">${escapeHtml(item.provider || "-")}</span>
-          ${newsSentimentDot(item.sentiment_label)}${escapeHtml(item.sentiment_label || "中性")}
+          ${newsSentimentDot(item.sentiment_label)}${escapeHtml(item.sentiment_label || "未评分")}
         </div>
         <div class="news-headline">${title}${original}</div>
         <div class="news-tags">${tags}</div>

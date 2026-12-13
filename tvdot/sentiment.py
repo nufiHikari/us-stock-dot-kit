@@ -117,6 +117,28 @@ def label_for(value: float | None) -> str | None:
     return "中性"
 
 
+LLM_LABEL_VALUES = {"利好": 0.6, "中性": 0.0, "利空": -0.6}
+
+
+def apply_llm_labels(items: list[dict]) -> int:
+    """Project LLM labels onto the displayed fields so panel and index agree.
+
+    ``fetch_news`` always annotates with the lexicon; with ``engine="llm"`` the
+    index already prefers ``llm_label``, so the panel must show the same label.
+    """
+    applied = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("llm_label")
+        if label not in LLM_LABEL_VALUES:
+            continue
+        item["sentiment"] = LLM_LABEL_VALUES[label]
+        item["sentiment_label"] = label
+        applied += 1
+    return applied
+
+
 def _news_value(item: dict[str, Any]) -> float | None:
     if str(item.get("lang") or "en").lower() == "zh":
         return None
@@ -171,7 +193,7 @@ def _parse_published(value: Any) -> datetime | None:
 
 
 def _value_for_engine(item: dict[str, Any], engine: str, social: bool) -> tuple[float | None, str | None]:
-    mapping = {"利好": 0.6, "中性": 0.0, "利空": -0.6}
+    mapping = LLM_LABEL_VALUES
     if engine == "llm":
         llm_label = item.get("llm_label")
         if llm_label in mapping:

@@ -1190,6 +1190,7 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.1); }
 .sent-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-left: 4px; }
 .sent-dot.bull { background: var(--green); box-shadow: 0 0 5px rgba(16, 185, 129, 0.7); }
 .sent-dot.neutral { background: var(--muted); }
+.sent-dot.unscored { background: transparent; border: 1px solid var(--muted); }
 .sent-dot.bear { background: var(--red); box-shadow: 0 0 5px rgba(244, 63, 94, 0.7); }
 .news-source-status {
   position: absolute; bottom: 0; left: 0; right: 0; padding: 5px 10px;
