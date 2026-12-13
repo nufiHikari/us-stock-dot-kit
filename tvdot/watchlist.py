@@ -241,10 +241,23 @@ def load_watchlist(store_path: Path = DEFAULT_WATCHLIST_PATH) -> dict[str, Any]:
         return _load_unlocked(store_path)
 
 
+def _resolve_group_name(groups: dict[str, Any], name: str) -> str:
+    """Keep OpenD's exact key; accept trimmed input only for an unambiguous match."""
+    if name in groups or name == ALL_GROUPS:
+        return name
+    trimmed = name.strip()
+    if not trimmed or trimmed == ALL_GROUPS:
+        return trimmed
+    matches = [key for key in groups if key.strip() == trimmed]
+    if len(matches) > 1:
+        raise ValueError(f"自选股分组名称不唯一，请使用完整分组名: {name}")
+    return matches[0] if matches else trimmed
+
+
 def _symbols_from_groups(groups: dict[str, dict[str, Any]], group: str | None = None) -> list[str]:
     selected = groups.values()
-    if group is not None and str(group).strip() and str(group).strip().upper() != ALL_GROUPS:
-        target = groups.get(str(group).strip())
+    if group and group.strip() and group.strip().upper() != ALL_GROUPS:
+        target = groups.get(_resolve_group_name(groups, group))
         selected = [target] if target else []
     symbols: list[str] = []
     seen: set[str] = set()
@@ -276,7 +289,7 @@ def get_watchlist_snapshot(
     payload = load_watchlist(store_path)
     groups = payload["groups"]
     all_symbols = _symbols_from_groups(groups)
-    target_group = str(group).strip() if group is not None and str(group).strip() else payload["active_group"]
+    target_group = group if group and group.strip() else payload["active_group"]
     active_symbols = _symbols_from_groups(groups, target_group)
     return {
         **payload,
@@ -389,7 +402,7 @@ def format_watchlist_markdown(
 
     groups = snapshot.get("groups") if isinstance(snapshot.get("groups"), dict) else {}
     all_symbols = snapshot.get("all_symbols") if isinstance(snapshot.get("all_symbols"), list) else []
-    target = str(group).strip() if group is not None and str(group).strip() else str(
+    target = _resolve_group_name(groups, group) if group and group.strip() else str(
         snapshot.get("active_group") or ALL_GROUPS
     )
 
@@ -448,9 +461,9 @@ def format_watchlist_markdown(
 def set_active_group(group_name: str, store_path: Path = DEFAULT_WATCHLIST_PATH) -> dict[str, Any]:
     """Switch the active group; ``ALL`` or an existing group name is required."""
 
-    target = str(group_name or "").strip()
     with _STORE_LOCK:
         payload = _load_unlocked(store_path)
+        target = _resolve_group_name(payload["groups"], group_name or "")
         if target != ALL_GROUPS and target not in payload["groups"]:
             raise ValueError(f"未知自选股分组: {target or '(空)'}")
         payload["active_group"] = target

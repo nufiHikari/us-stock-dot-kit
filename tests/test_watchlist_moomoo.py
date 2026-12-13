@@ -611,6 +611,35 @@ class WebMoomooApiTests(unittest.TestCase):
         )
         self.assertEqual(self.client.get("/api/watchlist").json()["active_group"], "第二组")
 
+    def test_opend_group_whitespace_in_switch_and_screen(self):
+        groups = {"Semi ": self._groups(["AMD"])["美股核心"]}
+        watchlist.save_synced_watchlist(groups, sync_meta={}, store_path=self.watchlist_path)
+        for name in ("Semi ", "Semi"):
+            response = self.client.post("/api/watchlist/active-group", json={"group_name": name})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["active_group"], "Semi ")
+            self.assertEqual(response.json()["active_symbols"], ["AMD"])
+
+        groups["Semi"] = self._groups(["NVDA"])["美股核心"]
+        watchlist.save_synced_watchlist(groups, sync_meta={}, store_path=self.watchlist_path)
+        self.assertEqual(self.client.get("/api/watchlist").json()["active_symbols"], ["AMD"])
+        with (
+            patch.object(
+                market_data, "get_watchlist_symbols",
+                side_effect=lambda name: watchlist.get_watchlist_symbols(name, self.watchlist_path),
+            ),
+            patch("tvdot.screener._scan_one", return_value=None) as scan,
+        ):
+            for name, symbol in (("Semi ", "AMD"), ("Semi", "NVDA")):
+                scan.reset_mock()
+                response = self.client.get("/api/screen", params={"universe": f"watchlist:{name}"})
+                self.assertEqual(response.status_code, 200)
+                scan.assert_called_once()
+                self.assertEqual(scan.call_args.args[0], symbol)
+            response = self.client.get("/api/screen", params={"universe": "watchlist: Semi"})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("不唯一", response.json()["detail"])
+
     def test_sync_saves_snapshot_and_returns_diff(self):
         fetched = {
             "source": "moomoo",

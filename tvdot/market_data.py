@@ -635,10 +635,10 @@ def resolve_symbols(universe: str | None = None, symbols: str | None = None) -> 
                 seen.add(s)
                 unique.append(s)
         return unique
-    raw_key = (universe or "us_top50").strip()
-    key = raw_key.lower()
+    raw_key = universe or "us_top50"
+    key = raw_key.strip().lower()
     if key == "watchlist" or key.startswith("watchlist:"):
-        group = raw_key.split(":", 1)[1].strip() if ":" in raw_key else None
+        group = raw_key.split(":", 1)[1] if ":" in raw_key else None
         resolved = get_watchlist_symbols(group)
         if not resolved:
             raise ValueError("本地自选股列表为空，请先同步 Moomoo 自选股或手动导入代码。")
