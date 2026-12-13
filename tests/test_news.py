@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+import concurrent.futures
 import os
 from pathlib import Path
 import tempfile
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from tvdot import market_data
 from tvdot import news as news_mod
+from tvdot import shuji as shuji_mod
 
 with patch("dotenv.load_dotenv"):
     from tvdot import web_server
@@ -517,6 +519,98 @@ class MissingKeyTests(NewsTestCase):
         fake.assert_not_called()
 
 
+class ShujiProviderTests(NewsTestCase):
+    def setUp(self):
+        super().setUp()
+        shuji_mod.reset_state()
+        self.addCleanup(shuji_mod.reset_state)
+
+    def _record(self, rid=1, title="英伟达发布新芯片", *, url=""):
+        now = _utc_now().replace(microsecond=0)
+        return shuji_mod.ShujiRecord(
+            id=rid,
+            grp="cn_hk",
+            source="财联社",
+            title=title,
+            summary="",
+            url=url,
+            published=now,
+            first_seen=now,
+            lang="zh",
+        )
+
+    def test_missing_key_is_skipped_without_network(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            news_mod, "_company_name", return_value=None
+        ), patch.object(shuji_mod, "_open_stream", side_effect=AssertionError("no network")):
+            result = news_mod.fetch_news("NVDA", sources=["shuji"], refresh=True, with_sentiment=False)
+        meta = result["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "skipped")
+        self.assertIn("SHUJI_API_KEY", meta["error"])
+
+    def test_url_less_shuji_items_are_kept_but_others_are_not(self):
+        now = _utc_now()
+        start = now - timedelta(days=1)
+        shuji_item = _raw_item(id="shuji:1", provider="shuji", providers=["shuji"], url="", published_at=_iso(now))
+        google_item = _raw_item(id="google:1", provider="google", providers=["google"], url="", published_at=_iso(now))
+        kept = news_mod._filter_items([shuji_item, google_item], start, now)
+        self.assertEqual([item["provider"] for item in kept], ["shuji"])
+        bad = dict(shuji_item, url="javascript:alert(1)")
+        self.assertEqual(news_mod._filter_items([bad], start, now), [])
+
+    def test_dedupe_keeps_two_url_less_items(self):
+        now = _utc_now()
+        first = _raw_item(
+            id="shuji:1", provider="shuji", providers=["shuji"], url="",
+            headline="英伟达发布新芯片", published_at=_iso(now),
+        )
+        second = _raw_item(
+            id="shuji:2", provider="shuji", providers=["shuji"], url="",
+            headline="特斯拉上海工厂扩产", published_at=_iso(now),
+        )
+        self.assertEqual(len(news_mod._dedupe([first, second])), 2)
+
+    def test_meta_note_and_lang(self):
+        record = self._record()
+        with patch.dict(os.environ, {"SHUJI_API_KEY": "k"}, clear=True), patch.object(
+            news_mod, "_company_name", return_value=None
+        ), patch.object(shuji_mod, "fetch_items", return_value=[record]), patch.object(
+            shuji_mod, "coverage_note", return_value="本地缓冲 9 条"
+        ):
+            result = news_mod.fetch_news("NVDA", sources=["shuji"], refresh=True, with_sentiment=False)
+        meta = result["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "ok")
+        self.assertEqual(meta["note"], "本地缓冲 9 条")
+        item = result["items"][0]
+        self.assertEqual(item["provider"], "shuji")
+        self.assertEqual(item["lang"], "zh")
+        self.assertEqual(item["url"], "")
+
+    def test_test_news_provider_probes_connection(self):
+        with patch.object(
+            shuji_mod, "test_connection", return_value={"ok": True, "message": "凭证有效"}
+        ) as probe:
+            result = news_mod.test_news_provider("shuji", "NVDA")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["message"], "凭证有效")
+        probe.assert_called_once()
+
+    def test_worker_pool_covers_every_enabled_source(self):
+        real = concurrent.futures.ThreadPoolExecutor
+        captured = {}
+
+        def factory(*args, **kwargs):
+            captured.update(kwargs)
+            return real(*args, **kwargs)
+
+        providers = {name: (lambda *a, **k: []) for name in ("a", "b", "c", "d", "e", "f")}
+        with patch.dict(news_mod.NEWS_PROVIDERS, providers), patch.object(
+            news_mod.concurrent.futures, "ThreadPoolExecutor", side_effect=factory
+        ):
+            news_mod.fetch_news("POOL", sources=list(providers), refresh=True, with_sentiment=False)
+        self.assertGreaterEqual(captured.get("max_workers", 0), 6)
+
+
 class CacheTests(NewsTestCase):
     def test_cache_hit_and_refresh(self):
         now = _utc_now()
@@ -809,6 +903,7 @@ class NewsApiTests(unittest.TestCase):
     def test_config_masks_keys_and_configured_flags(self):
         env = {
             "FINNHUB_API_KEY": "abcdef123456",
+            "SHUJI_API_KEY": "etr_test_key_abcdefghijklmnopqrstuvwxyz",
             "REDDIT_CLIENT_ID": "reddit-client-id-value",
             "REDDIT_CLIENT_SECRET": "reddit-secret-value",
             "NEWS_LLM_API_KEY": "llm-key-value",
@@ -816,9 +911,12 @@ class NewsApiTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             body = self.client.get("/api/news/config").json()
         self.assertEqual(body["news"]["finnhub_api_key"], "abcd...3456")
+        self.assertNotEqual(body["news"]["shuji_api_key"], "etr_test_key_abcdefghijklmnopqrstuvwxyz")
+        self.assertEqual(body["news"]["shuji_max_items"], 12)
         self.assertNotEqual(body["social"]["reddit_client_id"], "reddit-client-id-value")
         self.assertNotEqual(body["llm"]["api_key"], "llm-key-value")
         self.assertTrue(body["providers"]["finnhub"]["configured"])
+        self.assertTrue(body["providers"]["shuji"]["configured"])
         self.assertTrue(body["providers"]["reddit"]["configured"])
         self.assertTrue(body["providers"]["yahoo"]["configured"])
 
@@ -828,6 +926,8 @@ class NewsApiTests(unittest.TestCase):
                 "/api/news/config",
                 json={
                     "finnhub_api_key": "__clear__",
+                    "shuji_api_key": "__clear__",
+                    "shuji_max_items": 999,
                     "reddit_client_id": "new-id",
                     "news_default_days": 99,
                     "news_default_limit": 0,
@@ -839,6 +939,8 @@ class NewsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         updates = persist.call_args.args[0]
         self.assertEqual(updates["FINNHUB_API_KEY"], "")
+        self.assertEqual(updates["SHUJI_API_KEY"], "")
+        self.assertEqual(updates["SHUJI_MAX_ITEMS"], "50")
         self.assertEqual(updates["REDDIT_CLIENT_ID"], "new-id")
         self.assertEqual(updates["NEWS_DEFAULT_DAYS"], "30")
         self.assertEqual(updates["NEWS_DEFAULT_LIMIT"], "1")

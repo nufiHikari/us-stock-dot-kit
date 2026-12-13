@@ -21,9 +21,13 @@ import httpx
 import yfinance as yf
 
 from tvdot.market_data import _cache_get, _cache_set, get_data_source_settings, get_fundamentals
+from tvdot import shuji as shuji_feed
 
+# 薯鸡（shuji）需要 API Key，默认不启用：用户在设置里勾选或写入 NEWS_SOURCES 后才请求。
 DEFAULT_SOURCES = ("yahoo", "alpaca", "finnhub", "google", "sec")
-PROVIDER_PRIORITY = {"alpaca": 0, "finnhub": 1, "yahoo": 2, "google": 3}
+PROVIDER_PRIORITY = {"alpaca": 0, "finnhub": 1, "yahoo": 2, "google": 3, "shuji": 4}
+# 这些源的编辑约定允许没有原文链接（薯鸡的「快讯八合一」天然无 URL）；其余源仍必须有 http(s) 链接。
+URL_OPTIONAL_PROVIDERS = frozenset({"shuji"})
 SEC_FORMS = {
     "8-K", "10-Q", "10-K", "6-K", "20-F", "S-1", "4", "SC 13D", "SC 13G", "144", "DEF 14A",
 }
@@ -157,6 +161,10 @@ def get_news_settings() -> dict[str, Any]:
         "alpaca_api_secret": data_settings.get("alpaca_api_secret", ""),
         "sentiment_engine": os.getenv("NEWS_SENTIMENT_ENGINE", "lexicon").strip().lower() or "lexicon",
         "llm_summary": _env_bool("NEWS_LLM_SUMMARY", False),
+        "shuji_api_key": os.getenv("SHUJI_API_KEY", "").strip(),
+        "shuji_max_items": _clamp_int(
+            os.getenv("SHUJI_MAX_ITEMS"), shuji_feed.MAX_ITEMS_DEFAULT, 1, shuji_feed.MAX_ITEMS_CAP
+        ),
     }
 
 
@@ -477,8 +485,8 @@ def _fetch_finnhub(symbol: str, start: datetime, end: datetime, settings: dict[s
     return items
 
 
-def _company_name(symbol: str) -> str | None:
-    """Company short name for building queries, waiting at most a few seconds.
+def _company_name(symbol: str, timeout: float | None = None) -> str | None:
+    """Company short name for building queries, waiting at most ``timeout`` seconds.
 
     The name comes from a fundamentals lookup that is slow, or unreachable, on some
     networks; a query must fall back to the ticker alone instead of blocking for it.
@@ -504,7 +512,7 @@ def _company_name(symbol: str) -> str | None:
                 target=_resolve_name, args=(clean, future), name=f"news-name-{clean}", daemon=True
             ).start()
     try:
-        name = future.result(timeout=NAME_LOOKUP_BUDGET_SECONDS)
+        name = future.result(timeout=NAME_LOOKUP_BUDGET_SECONDS if timeout is None else timeout)
     except concurrent.futures.TimeoutError:
         return None
     except Exception:
@@ -717,12 +725,51 @@ def _fetch_sec(symbol: str, start: datetime, end: datetime, settings: dict[str, 
     return items
 
 
+def _fetch_shuji(
+    symbol: str, start: datetime, end: datetime, settings: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """薯鸡是全局中文新闻流：叶子模块维护本地缓冲，这里只做按 symbol 取数与字段包装。"""
+    if not str(settings.get("shuji_api_key") or "").strip():
+        raise _SourceSkipped("未配置 SHUJI_API_KEY")
+    # 英短名只是加分项：最多等 0.5 秒，不能让它把 12 秒的源预算吃光。
+    short_name = _company_name(symbol, timeout=0.5)
+    try:
+        records = shuji_feed.fetch_items(
+            symbol,
+            start,
+            end,
+            settings,
+            extra_names=[short_name] if short_name else [],
+            refresh=bool(settings.get("refresh")),
+        )
+    except shuji_feed.ShujiNotConfigured as exc:
+        raise _SourceSkipped(str(exc)) from None
+    except (shuji_feed.ShujiAuthError, shuji_feed.ShujiUnavailable) as exc:
+        raise _SourceUnavailable(str(exc)) from None
+    return [
+        _base_item(
+            provider="shuji",
+            source_id=record.id,
+            kind="news",
+            symbol=symbol,
+            headline=record.title,
+            summary=record.summary,
+            url=record.url,
+            source=record.source,
+            published=record.published,
+            lang=record.lang,
+        )
+        for record in records
+    ]
+
+
 NEWS_PROVIDERS: dict[str, Callable[[str, datetime, datetime, dict[str, Any]], list[dict[str, Any]]]] = {
     "yahoo": _fetch_yahoo,
     "alpaca": _fetch_alpaca,
     "finnhub": _fetch_finnhub,
     "google": _fetch_google,
     "sec": _fetch_sec,
+    "shuji": _fetch_shuji,
 }
 
 
@@ -743,7 +790,7 @@ def _run_provider(
             cached = _cache_get(cache_key)
             if cached is not None:
                 return ("ok", deepcopy(cached), "", int((time.monotonic() - started) * 1000), "缓存")
-        items = fetch(symbol, start, end, settings)
+        items = fetch(symbol, start, end, dict(settings, refresh=refresh))
         ttl = int(settings.get("cache_ttl_seconds", 300))
         if provider == "google":
             ttl = max(ttl, 600)
@@ -850,7 +897,13 @@ def _filter_items(items: list[dict[str, Any]], start: datetime, end: datetime) -
     for item in items:
         if not isinstance(item, dict):
             continue
-        if not str(item.get("headline") or "").strip() or not _safe_url(item.get("url")):
+        if not str(item.get("headline") or "").strip():
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        clean_url = _safe_url(raw_url)
+        if raw_url and not clean_url:
+            continue  # 明确给了非法链接（javascript: 等）就丢弃，不降级成无链接条目
+        if not clean_url and item.get("provider") not in URL_OPTIONAL_PROVIDERS:
             continue
         published = _parse_datetime_utc(item.get("published_at"))
         if published is None or published < start or published > latest:
@@ -904,7 +957,8 @@ def fetch_news(
             return result
 
     start = fetched_at - timedelta(days=clean_days)
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+    # 源数量会随用户启用而增加；固定 5 个 worker 会让第 6 个源排队等到 12s 超时。
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(5, len(source_list)))
     futures: dict[concurrent.futures.Future, str] = {}
     for provider in source_list:
         fetch = NEWS_PROVIDERS[provider]
@@ -946,6 +1000,9 @@ def fetch_news(
             entry["note"] = note
         if provider == "sec" and not settings.get("sec_user_agent_custom"):
             entry["note"] = "未配置 SEC_USER_AGENT，使用默认 UA；建议配置含邮箱的 UA"
+        if provider == "shuji" and status == "ok":
+            # 薯鸡只覆盖本地缓冲里的时间窗；写清楚漏斗才不会让「0 条」看起来像接入坏了。
+            entry["note"] = shuji_feed.coverage_note()
         source_meta[provider] = entry
     for future, provider in futures.items():
         if future in done:
@@ -991,6 +1048,10 @@ def test_news_provider(provider: str, symbol: str = "AAPL") -> dict[str, Any]:
     name = str(provider or "").strip().lower()
     if name not in NEWS_PROVIDERS:
         return {"ok": False, "message": f"未知新闻源: {name}", "count": 0}
+    if name == "shuji":
+        # 通用「取 5 条」会因当日无命中而误报「没数据」；直接验连接才知道 Key 是否有效。
+        result = shuji_feed.test_connection(get_news_settings())
+        return {"ok": bool(result.get("ok")), "message": str(result.get("message") or ""), "count": 0}
     result = fetch_news(symbol, 7, 5, [name], refresh=True, with_sentiment=False)
     meta = (result.get("meta", {}).get("sources") or {}).get(name) or {}
     status = meta.get("status", "error")

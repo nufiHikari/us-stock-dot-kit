@@ -594,11 +594,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl_monitor.set_defaults(func=_cmd_watchlist_monitor)
 
     # news
-    p_news = sub.add_parser("news", help="Aggregate Yahoo/Alpaca/Finnhub/Google/SEC news for a US stock")
+    p_news = sub.add_parser("news", help="Aggregate Yahoo/Alpaca/Finnhub/Google/SEC/薯鸡 news for a US stock")
     p_news.add_argument("symbol", nargs="?", help="US ticker symbol (e.g. NVDA)")
     p_news.add_argument("--days", type=int, default=None, help="Lookback days (default: NEWS_DEFAULT_DAYS, max 30)")
     p_news.add_argument("--limit", type=int, default=None, help="Max merged items (default: NEWS_DEFAULT_LIMIT)")
-    p_news.add_argument("--sources", default=None, help="Comma-separated sources: yahoo,alpaca,finnhub,google,sec")
+    p_news.add_argument("--sources", default=None, help="Comma-separated sources: yahoo,alpaca,finnhub,google,sec,shuji")
     p_news.add_argument("--refresh", action="store_true", help="Bypass cache")
     p_news.add_argument("--zh", action="store_true", help="Generate Chinese summaries with the configured LLM")
     p_news.add_argument("--watchlist", nargs="?", const="", default=None, metavar="GROUP", help="Fetch top 3 headlines for up to 20 watchlist symbols")

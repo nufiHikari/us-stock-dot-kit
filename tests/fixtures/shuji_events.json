@@ -1,0 +1,110 @@
+[
+ {
+  "id": 357,
+  "source_name": "华尔街见闻 全球7x24快讯",
+  "grp": "cn_hk",
+  "title": "美股盘前，AI交易抛售暂缓，英伟达涨超4%，Anthropic涨超6%，SpaceX涨超4%；纳指期货盘前时段涨约2.8%，标普500指数期货涨约2%。",
+  "summary": "美股盘前，AI交易抛售暂缓，英伟达涨超4%，Anthropic涨超6%，SpaceX涨超4%；纳指期货盘前时段涨约2.8%，标普500指数期货涨约2%。",
+  "url": "https://wallstreetcn.com/livenews/3206932",
+  "published_at": "2026-11-27 09:00:28 UTC",
+  "first_seen_at": "2026-11-27 09:00:31 UTC",
+  "matched_keywords": "英伟达",
+  "is_chinese": true
+ },
+ {
+  "id": 3989,
+  "source_name": "快讯八合一",
+  "grp": "mx_aggregate",
+  "title": "4🐼:",
+  "summary": "4🐼: 彭博：白宫国家经济委员会主任凯文·哈塞特表示，如果证实一些最先进的芯片落入中国手中，美国对高端半导体的出口管制将会“收紧”。 哈塞特表示，任何已运抵中国的芯片很快都将过时，而下一代先进芯片的销售程序将更加严格。 众议员迈克尔·麦考尔表示，特朗普施压让黄仁勋复职，制造了“国家安全风险”，他预计新当选的民主党控制的国会将致力于收紧对华出口管制。\t\t\t\t\r 免责声明：信息来源于官方媒体/网络新闻等，仅信息分享，不作为投资建议！",
+  "url": "",
+  "published_at": "2026-11-29 15:57:09 UTC",
+  "first_seen_at": "2026-11-29 18:21:16 UTC",
+  "matched_keywords": "出口管制,复职",
+  "is_chinese": true
+ },
+ {
+  "id": 4212,
+  "source_name": "快讯八合一",
+  "grp": "mx_aggregate",
+  "title": "1:【国泰海通医药｜当下买什么】",
+  "summary": "1:【国泰海通医药｜当下买什么】  [玫瑰]创新药：拥抱确定性，出海进入1→100兑现，27年出海资产3期持续加速，多款核心管线即将进入商业化兑现期。  [玫瑰]CXO：看好外需CDMO业绩持续兑现和国内CRO产业链景气度复苏。  [玫瑰]医疗器械：估值低+仓位低，27年龙头业绩加速，望迎来业绩估值双升。  [玫瑰]上游生命科学：AI for Science带动早研需求回升。  [拳头]重点推荐： A股组合：恒瑞医药，药明康德，迈瑞医疗、惠泰医疗、泰格医药、长春高新，海思科、百利天恒、科伦药业、新产业  H股组合：石药集团、翰森制药、信达生物、药明生物、药明合联、百奥赛图、百济神州、科伦博泰、康诺亚  国泰海通医药团队\t\t\t\t\r 免责声明：信息来源于官方媒体/网络新闻等，仅信息分享，不作为投资建议！",
+  "url": "",
+  "published_at": "2026-11-29 22:50:54 UTC",
+  "first_seen_at": "2026-11-29 22:50:55 UTC",
+  "matched_keywords": "",
+  "is_chinese": true
+ },
+ {
+  "id": 21,
+  "source_name": "Nasdaq 实时停牌(含T1新闻)",
+  "grp": "sec_us",
+  "title": "PFSA",
+  "summary": "Halt Date Halt Time Issue Symbol Issue Name Market Reason Code Pause Threshold Price Resumption Date Resumption Quote Time Resumption Trade Time 11/25/2026 19:50:00.000 PFSA Profusa, Inc. NASDAQ T1",
+  "url": "",
+  "published_at": "2026-11-25 05:00:00 UTC",
+  "first_seen_at": "2026-11-27 08:58:23 UTC",
+  "matched_keywords": "halt",
+  "is_chinese": false
+ },
+ {
+  "id": 2,
+  "source_name": "美联储(Fed)新闻与决议",
+  "grp": "macro_cb",
+  "title": "Agencies announce dollar thresholds for smaller loan exemption from appraisal requirements for higher-priced mortgage loans",
+  "summary": "Agencies announce dollar thresholds for smaller loan exemption from appraisal requirements for higher-priced mortgage loans",
+  "url": "https://www.federalreserve.gov/newsevents/pressreleases/bcreg20261125a.htm",
+  "published_at": "2026-11-25 20:00:00 UTC",
+  "first_seen_at": "2026-11-27 08:58:23 UTC",
+  "matched_keywords": "",
+  "is_chinese": false
+ },
+ {
+  "id": 230,
+  "source_name": "NVIDIA 官方新闻室",
+  "grp": "tech_fda_disaster",
+  "title": "Merry Making: Play, Build and Create With NVIDIA Technologies This Holiday Season",
+  "summary": "The elves don’t have to be the only ones busy in the workshop this holiday season. With the lights twinkling and the gift wrap out, it’s the perfect time to give someone — or yourself — a spark to take a hobby to the next level. For some, that means diving into a new game. […]",
+  "url": "https://blogs.nvidia.com/blog/nvidia-technologies-holidays-2026/",
+  "published_at": "2026-11-23 17:00:08 UTC",
+  "first_seen_at": "2026-11-27 08:58:24 UTC",
+  "matched_keywords": "",
+  "is_chinese": false
+ },
+ {
+  "id": 41,
+  "source_name": "OKX 下架公告API",
+  "grp": "crypto_pred",
+  "title": "OKX to delist DORA, ICX, STORJ, ZEUS and ELF spot trading pairs",
+  "summary": "",
+  "url": "https://www.okx.com/en-us/help/okx-to-delist-dora-icx-storj-zeus-and-elf-spot-trading-pairs",
+  "published_at": "2026-09-23 10:00:13 UTC",
+  "first_seen_at": "2026-11-27 08:58:23 UTC",
+  "matched_keywords": "delist",
+  "is_chinese": false
+ },
+ {
+  "id": 4596,
+  "source_name": "水木调研",
+  "grp": "mx_aggregate",
+  "title": "水木调研纪要 2026-11-30 08:46:43",
+  "summary": "水木调研纪要 2026-11-30 08:46:43  <浙商食饮|张潇倩> 反弹下如何布局？#建议逢低加仓股息红利！（20261129）  1??浙商研究如何看待本轮反弹？  国常会重磅表态，本轮或升级为“修复式反弹”。  【策略观点】本轮反弹级别高于11月初，整体看好至明年春季的市场表现，但期间仍可能出现回踩，操作上以逢低增配为主。短期重点关注半导体设备/PCB/光模块等超跌高弹性方向；红利与价值板块短期虽面临逆风，但拉长周期仍具备配置价值。  【固收观点】当前策略以时间换空间，短期以观望或快进快出为主，逢调整逐步增配，待市场形势明朗后积极把握跨年行情。  【金工观点】市场边际卖压显著减弱，流动性修复叠加海外利空逐步消化，预计12月市场延续V型反弹，进入risk on阶段。节奏上，优先关注超跌科技龙头，随后逐步向小微盘下沉。  2??落地到食饮板块，我们认为如何进行配置？  虽市场预期短期科技呈强弹性，但资金中期“均衡配置”方向不改，股息红利仍为主线，过程中，我们更建议#“捞跌来下来的股息红利及真成长标的”，逢低积极布局！  ① 核心-红利个股（股息率）：伊利（??4.7%??）/茅台（??3.8%??）/颐海（??7.0%??）/康师傅（??7.1%??）/统一（??6.7%??）。  ② 扩散-红利个股（股息率）：安井（A-??4.5%??/H-??6.9%??）/青啤（A-??4.2%??/H-??6.1%??）/华润啤酒（??5.9%??）/洽洽（??4.8%??）/巴比食品（??5.0%??）/中炬（??3.5%??）等。  ③ 强α-真成长（27年业绩或加速&强α）：蒙牛/妙可/燕啤/农夫/西麦/H&H/泉阳泉/新乳业/百龙等。  --------------------  浙商食饮 张潇倩Iris/孙天一/杜宛泽/何宇航/隋牧含/杨美云，欢迎沟通个股",
+  "url": "",
+  "published_at": "2026-11-30 00:46:43 UTC",
+  "first_seen_at": "2026-11-30 00:46:43 UTC",
+  "matched_keywords": "国常会",
+  "is_chinese": true
+ },
+ {
+  "id": 402,
+  "source_name": "财联社(CLS) 7x24电报API",
+  "grp": "cn_hk",
+  "title": "[加红] 美股科技股盘前普涨，SK海力士、美光科技涨超6%，SpaceX、英伟达涨超4%，亚马逊涨超3%，Meta、微软、特斯拉、谷歌A涨超2%，苹果涨0.9%。",
+  "summary": "美股科技股盘前普涨，SK海力士、美光科技涨超6%，SpaceX、英伟达涨超4%，亚马逊涨超3%，Meta、微软、特斯拉、谷歌A涨超2%，苹果涨0.9%。",
+  "url": "https://www.cls.cn/detail/2546723",
+  "published_at": "2026-11-27 09:03:54 UTC",
+  "first_seen_at": "2026-11-27 09:04:01 UTC",
+  "matched_keywords": "英伟达,特斯拉,苹果",
+  "is_chinese": true
+ }
+]

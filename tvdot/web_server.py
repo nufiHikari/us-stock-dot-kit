@@ -2095,6 +2095,8 @@ class NewsConfigUpdate(BaseModel):
     news_llm_api_key: str | None = None
     news_llm_base_url: str | None = None
     news_llm_max_items: int | None = None
+    shuji_api_key: str | None = None
+    shuji_max_items: int | None = None
 
 
 class NewsSummarizeRequest(BaseModel):
@@ -2125,6 +2127,8 @@ def _news_config_payload() -> dict[str, Any]:
             "sec_user_agent_custom": news["sec_user_agent_custom"],
             "sentiment_engine": news["sentiment_engine"],
             "llm_summary": news["llm_summary"],
+            "shuji_api_key": _mask_key(news["shuji_api_key"]),
+            "shuji_max_items": news["shuji_max_items"],
         },
         "social": {
             "sources": social["sources"],
@@ -2153,6 +2157,7 @@ def _news_config_payload() -> dict[str, Any]:
             "finnhub": {"configured": bool(news["finnhub_api_key"])},
             "google": {"configured": True},
             "sec": {"configured": True, "user_agent_custom": news["sec_user_agent_custom"]},
+            "shuji": {"configured": bool(news["shuji_api_key"])},
             "reddit": {"configured": social["reddit_configured"]},
         },
     }
@@ -2224,6 +2229,9 @@ def _news_config_updates(payload: NewsConfigUpdate) -> dict[str, str]:
         updates["NEWS_LLM_BASE_URL"] = payload.news_llm_base_url.strip()
     if payload.news_llm_max_items is not None:
         updates["NEWS_LLM_MAX_ITEMS"] = str(_news_clamp_int(payload.news_llm_max_items, 20, 1, 100))
+    set_key(payload.shuji_api_key, "SHUJI_API_KEY")
+    if payload.shuji_max_items is not None:
+        updates["SHUJI_MAX_ITEMS"] = str(_news_clamp_int(payload.shuji_max_items, 12, 1, 50))
     return updates
 
 

@@ -1,12 +1,42 @@
 # 薯鸡 Bot 接入方案（新闻板块 / 情绪指数）
 
 > 规划：Antigravity · Claude（`claude-sonnet-5-5-high`），2026-12-13。
-> 工程落地：本仓库的编码会话。**本文件是施工依据，不代表已实现。**
-> 当前状态：**M0 待钉契约** —— 薯鸡接口文档/样例尚未提供，M1–M3 未开工。
+> 工程落地：本仓库的编码会话。
+> 当前状态：**已实现 v1（新闻源 `shuji`）**。契约见 §0.1，与初版规划的差异见 §0.2。
+
+---
+
+## 0.1 实测契约（2026-12-13，已写进 `tvdot/shuji.py`）
+
+- `GET https://la-1.kano520.com/api/v1/news/stream/`，`Authorization: Bearer <SHUJI_API_KEY>`，
+  响应 `text/event-stream`；`retry: 3000` + 约 12 秒一条 `: heartbeat`。
+- 帧：`id: <int>` / `event: news` / `data: <单行 JSON>`。字段：`id`、`source_name`、`grp`、
+  `title`、`summary`、`url`（可为空）、`published_at`/`first_seen_at`（`YYYY-MM-DD HH:MM:SS UTC`，
+  少数只有日期）、`matched_keywords`、`is_chinese`。
+- 续传：`Last-Event-ID` = 「该编号之后」；不带该头只推最新一条；`0` 从 id=1 全量回放（实测
+  ~500 条/秒）；未来编号会静默；`-1`/`abc` → 400。**不支持任何查询参数**。
+- 401/403 → 长冷却；429 看 `Retry-After`；无 URL：`mx_aggregate` 100% 为空，`sec_us` 部分为空；
+  `published_at` 与 `id` 不同序，存在几个月前的回填旧闻。
+- 量级：~190 条/小时（峰值 578），3 天样例 4954 条，其中 75% 中文。
+
+## 0.2 与初版规划的差异（已落地）
+
+| 项 | 初版规划 | 落地 |
+| :--- | :--- | :--- |
+| 采集 | 每次按 symbol 开流 / 后台线程 | **进程内单例按需有界拉流**：探测最新 id → 回补 1000 条 → 静默即停，所有 symbol 共享缓冲 |
+| 默认 | `DEFAULT_SOURCES` 加 `shuji` | **保持 opt-in**：不改默认源，未配置 Key 的用户零请求、零噪声 |
+| 无 URL | 改全局 `_filter_items` | **provider 白名单** `URL_OPTIONAL_PROVIDERS`，其他源行为不变 |
+| 配置 | 再加 `SHUJI_GROUPS` / `SHUJI_ALIASES_EXTRA` | 本期不做，减少旋钮；分组与别名是代码常量 |
+| 持久化 | 可选 | 不做；重启后重新回补 |
+| 市场快讯面 | M5 可选 | 不做 |
+| base URL / 时区 | 可配 | **写死常量**：域名与 `UTC` 是契约事实，不开配置口 |
 
 ---
 
 ## 0. 结论先行
+
+> 下面是钉契约之前的初版规划正文，保留当时的取舍过程；**实现以 §0.1 / §0.2 为准**。
+> 与本文件冲突的旧描述（如「全市场快讯不进入 fetch_news」）已被 §0.2 取代。
 
 新增一个新闻源 provider `shuji`，厂商细节**全部**收敛在叶子模块 `tvdot/shuji.py`：
 `news.py` 只多一个薄包装 + 注册项，其余（缓存、去重、标签、情绪、LLM 摘要、CLI、MCP、
@@ -85,6 +115,9 @@ flowchart LR
 ---
 
 ## 3. 契约隔离：`tvdot/shuji.py`
+
+> 本节保留规划时的形状描述；真正的请求入口、异常与测试注入点以 `tvdot/shuji.py` 为准
+> （`_open_stream` 是唯一网络缝）。
 
 ```python
 CONTRACT_VERSION = "unpinned"   # M0 钉死后改为样例日期
@@ -337,7 +370,7 @@ node --check tvdot/web_ui/app.js
 
 ---
 
-## 13. 待确认清单（阻塞 M1）
+## 13. 待确认清单（不阻塞 v1；实测已覆盖大部分）
 
 **契约**
 

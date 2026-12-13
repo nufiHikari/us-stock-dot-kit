@@ -263,6 +263,8 @@
     newsConfigForm: document.getElementById("news-config-form"),
     newsFinnhubKey: document.getElementById("news-finnhub-key"),
     newsSecUa: document.getElementById("news-sec-ua"),
+    newsShujiKey: document.getElementById("news-shuji-key"),
+    newsShujiMaxItems: document.getElementById("news-shuji-max-items"),
     newsDefaultDays: document.getElementById("news-default-days"),
     newsDefaultLimit: document.getElementById("news-default-limit"),
     newsGoogleZh: document.getElementById("news-google-zh"),
@@ -1092,6 +1094,11 @@
         ? "留空表示使用默认 UA"
         : "默认 us-stock-dot-kit/0.1 (contact: unset)，建议配置邮箱";
     }
+    if (els.newsShujiKey) {
+      els.newsShujiKey.value = "";
+      els.newsShujiKey.placeholder = news.shuji_api_key ? `已配置 ${news.shuji_api_key}` : "未配置，留空表示不修改";
+    }
+    if (els.newsShujiMaxItems) els.newsShujiMaxItems.value = news.shuji_max_items ?? 12;
     if (els.newsDefaultDays) els.newsDefaultDays.value = news.default_days ?? 7;
     if (els.newsDefaultLimit) els.newsDefaultLimit.value = news.default_limit ?? 30;
     if (els.newsGoogleZh) els.newsGoogleZh.checked = Boolean(news.google_zh);
@@ -1131,13 +1138,17 @@
     } catch (_) {}
   }
 
+  function newsProviderLabel(provider) {
+    return { shuji: "薯鸡" }[provider] || provider || "-";
+  }
+
   function populateNewsSourceFilter() {
     if (!els.newsSourceFilter) return;
     const providers = [...new Set((state.newsPayload?.items || []).map((item) => item.provider).filter(Boolean))].sort();
     const previous = new Set([...els.newsSourceFilter.selectedOptions].map((option) => option.value));
     const keep = previous.size ? previous : new Set(providers);
     els.newsSourceFilter.innerHTML = providers
-      .map((provider) => `<option value="${escapeHtml(provider)}"${keep.has(provider) ? " selected" : ""}>${escapeHtml(provider)}</option>`)
+      .map((provider) => `<option value="${escapeHtml(provider)}"${keep.has(provider) ? " selected" : ""}>${escapeHtml(newsProviderLabel(provider))}</option>`)
       .join("");
   }
 
@@ -1179,7 +1190,7 @@
       <div class="news-item">
         <div class="news-meta">
           ${relativeTimeHtml(item.published_at)} · ${escapeHtml(item.source || "-")} ·
-          <span class="news-provider">${escapeHtml(item.provider || "-")}</span>
+          <span class="news-provider">${escapeHtml(newsProviderLabel(item.provider))}</span>
           ${newsSentimentDot(item.sentiment_label)}${escapeHtml(item.sentiment_label || "未评分")}
         </div>
         <div class="news-headline">${title}${original}</div>
@@ -1247,14 +1258,18 @@
     Object.entries(sources).forEach(([name, meta]) => {
       const status = meta?.status || "error";
       const count = status === "ok" ? `${Number(meta?.count) || 0}` : "";
-      parts.push(`${escapeHtml(name)} ${labels[status] || status}${count}`);
+      const detail = meta?.error || meta?.note || "";
+      const hover = detail ? ` title="${escapeHtml(detail)}"` : "";
+      parts.push(`<span${hover}>${escapeHtml(newsProviderLabel(name))} ${labels[status] || status}${count}</span>`);
     });
     const socialSources = state.socialPayload?.meta?.sources || {};
     Object.entries(socialSources).forEach(([name, meta]) => {
       if (name === "reddit" && !(state.newsPayload || state.socialPayload)) return;
       const status = meta?.status || "error";
       const count = status === "ok" ? `${Number(meta?.count) || 0}` : "";
-      parts.push(`${escapeHtml(name)} ${labels[status] || status}${count}`);
+      const detail = meta?.error || meta?.note || "";
+      const hover = detail ? ` title="${escapeHtml(detail)}"` : "";
+      parts.push(`<span${hover}>${escapeHtml(newsProviderLabel(name))} ${labels[status] || status}${count}</span>`);
     });
     els.newsSourceStatus.innerHTML = parts.join(" · ");
   }
@@ -1459,6 +1474,8 @@
       news_default_days: Number(els.newsDefaultDays.value) || 7,
       news_default_limit: Number(els.newsDefaultLimit.value) || 30,
       news_google_zh: els.newsGoogleZh.checked,
+      shuji_api_key: els.newsShujiKey ? els.newsShujiKey.value.trim() : "",
+      shuji_max_items: Number(els.newsShujiMaxItems?.value) || 12,
       social_sources: els.newsSocialOff.checked ? "off" : "reddit",
       reddit_client_id: els.newsRedditId.value.trim(),
       reddit_client_secret: els.newsRedditSecret.value.trim(),

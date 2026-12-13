@@ -641,6 +641,7 @@
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="finnhub" /> Finnhub（需 Key）</label>
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="google" /> Google News RSS（免费）</label>
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="sec" /> SEC EDGAR 公告（免费）</label>
+            <label class="cfg-checkbox"><input type="checkbox" data-news-src="shuji" /> 薯鸡 Bot 中文快讯（需 API Key）</label>
           </div>
           <div class="news-config-grid">
             <label>
@@ -650,6 +651,14 @@
             <label>
               <span>SEC User-Agent（建议含邮箱）</span>
               <input id="news-sec-ua" type="text" placeholder="us-stock-dot-kit/0.1 your@email.com" />
+            </label>
+            <label>
+              <span>薯鸡 Bot API Key</span>
+              <input id="news-shuji-key" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>薯鸡单源最多条数 (1-50)</span>
+              <input id="news-shuji-max-items" type="number" min="1" max="50" step="1" />
             </label>
             <label>
               <span>默认回看天数 (1-30)</span>
@@ -664,12 +673,18 @@
               <span>额外抓取 Google News 中文结果</span>
             </label>
           </div>
+          <div class="ds-note">
+            薯鸡是面向中文的全市场快讯流（SSE），只保存标题、摘要、链接与时间，不抓正文；
+            「快讯八合一」等条目本身没有原文链接，会以无链接文本展示。内容以中文为主，
+            <strong>规则词典不评分中文条目</strong>：要让中文新闻计入情绪指数，需把情绪引擎切到 LLM 并生成标签。
+          </div>
           <div class="news-test-row">
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="yahoo">测试 Yahoo</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="alpaca">测试 Alpaca</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="finnhub">测试 Finnhub</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="google">测试 Google</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="sec">测试 SEC</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-news-test="shuji">测试薯鸡</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="reddit">测试 Reddit</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="llm">测试摘要模型</button>
           </div>

@@ -127,8 +127,24 @@ Web 底部 Dock 新增「新闻资讯」Tab（新闻 / 公告 / Reddit 舆情）
 | Finnhub | `FINNHUB_API_KEY` | 官方 company-news，内置 55 次/60 秒限频 |
 | Google News RSS | 无需 Key；`NEWS_GOOGLE_ZH=true` 额外抓中文 | RSS 解析，缓存至少 600 秒 |
 | SEC EDGAR | `SEC_USER_AGENT`（建议含邮箱） | 8-K/10-Q/10-K 等公告，8-K items 映射中文标题；未配置时使用默认 UA 并在 meta 提示 |
+| 薯鸡 Bot（可选） | `SHUJI_API_KEY`；`SHUJI_MAX_ITEMS`（默认 12） | 登录制中文全市场快讯，走官方 SSE（`/api/v1/news/stream/`），按 symbol 在本地缓冲里过滤；无 Key 时零请求 |
 
 新闻聚合只保存标题、源自带摘要、链接与元数据，**不抓取或存储文章正文**。所有请求遇到 `401/403/429` 或 Cloudflare/验证页会直接标记该源为 `unavailable`，**不重试、不伪造 UA、不绕过访问控制**；本期不实现 X/Twitter、StockTwits 与 xAI 适配器（设置页只展示「后续支持」占位）。
+
+### 薯鸡 Bot 中文快讯（可选）
+
+在 <https://la-1.kano520.com/api-key/> 创建密钥后写入 `.env`（或在 Web「设置 → 新闻与舆情」勾选「薯鸡 Bot 中文快讯」并填入 Key）：
+
+```bash
+SHUJI_API_KEY=etr_xxx
+SHUJI_MAX_ITEMS=12   # 单源最多条数，1-50
+```
+
+薯鸡只有一个全市场 SSE 新闻流，没有按股票检索的参数。本工具用一个进程内单例连接把最近约 1000 条快讯拉进本地缓冲（约 6–19 小时，取决于新闻量），再按 ticker、英文公司名与内置中文别名（英伟达、特斯拉、苹果、阿里等）过滤出与该 symbol 相关的条目；首次拉取约 5–7 秒，之后同一进程内按 `NEWS_CACHE_TTL_SECONDS` 复用。`meta.sources.shuji.note` 会写明缓冲覆盖的时间范围，避免把「缓冲小」误读成「没新闻」。
+
+- 「快讯八合一」等聚合条目**本身没有原文链接**，会以无链接文本展示；其余源的条目仍然必须有 http(s) 链接才入库。
+- 内容以中文为主，`lang=zh` 的条目在默认 `lexicon` 情绪引擎下**不计入**情绪指数；要计入需把 `NEWS_SENTIMENT_ENGINE` 切到 `llm` 并让摘要模型生成利好/中性/利空标签（面板会显示「未评分」提示）。
+- 401/403 会冷却 15 分钟且不发请求，换 Key 后立即解除；临时故障时优先展示 30 分钟内的旧缓冲。
 
 ### Reddit 社交舆情（可选）
 
@@ -168,6 +184,8 @@ NEWS_LLM_MODEL=
 NEWS_LLM_API_KEY=
 NEWS_LLM_BASE_URL=
 NEWS_LLM_MAX_ITEMS=20
+SHUJI_API_KEY=
+SHUJI_MAX_ITEMS=12
 ```
 
 Web 端「新闻资讯」Tab 支持来源/标签过滤、公告子页、Reddit 指标条与热帖、手动「生成中文摘要」（LLM 未就绪时按钮禁用）；新闻每 5 分钟自动刷新（页面隐藏时跳过），不随 K 线周期切换重复请求。Copilot 问「为什么涨/跌、新闻、舆情、情绪、财报」等会拉取近 3 日新闻、公告与 Reddit 舆情，并在离线规则模式下也输出新闻表格与情绪指数。
