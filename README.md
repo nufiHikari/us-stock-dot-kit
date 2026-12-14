@@ -42,6 +42,37 @@ tvdot --help
 - `tvdot sentiment SYMBOL`：输出独立情绪指数（仅供参考，不计入技术评分）
 - `python -m tvdot.mcp_server`：部署为远程 HTTPS MCP 服务接入 ChatGPT Custom Connector
 
+### 从 Windows 看 Ubuntu 上的 K 线（Tailscale）
+
+Ubuntu 是唯一的行情源头：Moomoo OpenD、K 线拉取、指标计算与 AI 分析都在那台机器上执行，Windows 只是打开它的 Web 工作台，不在本地建离线副本。前提是两台设备登录了同一个 tailnet，`tailscale status` 互相能看到。
+
+在 Ubuntu 项目目录启动服务，只监听 Tailscale 网卡：
+
+```bash
+HOST=$(tailscale ip -4) bash start_web.sh
+```
+
+在 Windows PowerShell 中运行：
+
+```powershell
+.\start_ubuntu.ps1
+```
+
+脚本用 `tailscale status` 自动找出 tailnet 里唯一的 Linux 设备，探活 `/api/health` 后打开浏览器。tailnet 里有多个 Linux 设备时要显式传入主机名或 IP：
+
+```powershell
+.\start_ubuntu.ps1 yz-gl502vml
+```
+
+浏览器访问 `http://<主机名>:7860/`，看盘、切周期、指标叠加和 AI 分析都与 Ubuntu 本机一致；`/api/chart-stream` 的实时推送同样走 Ubuntu 的行情权限（`LV1/LV2/LV3/SF`）。服务端口不是 7860 时加 `-Port`。
+
+> [!WARNING]
+> 工作台本身没有登录认证。`HOST=$(tailscale ip -4)` 只把它暴露给你的 tailnet，不要改成 `HOST=0.0.0.0` —— 在共享或校园网下那等于对整个局域网开放。另外 tailscaled 要先于服务启动，否则绑定会失败。
+
+Ubuntu 重启后若忘了这一步，Windows 端的脚本会提示 `/api/health` 不可达并打出上面的启动命令。
+
+双击 `start_ubuntu.cmd` 即可运行同一个脚本，不走 PowerShell 的 ExecutionPolicy。Windows 若开着系统代理（`ProxyEnable=1`），浏览器会把 tailnet 地址也送进代理并收到 502，需把 `*.ts.net` 加进代理绕过列表；脚本的探活走 `curl --noproxy`，不受影响。
+
 ### Moomoo 自选股同步（可选、单向只读）
 
 Moomoo 自选股通过本机或局域网运行的 **Moomoo OpenD**（默认 `127.0.0.1:11111`）拉取，仅做单向只读同步，不会修改原账户自选列表。未安装 OpenD / SDK 时，Web 工作台、CLI、MCP 与本地缓存仍可正常使用，并可手动粘贴代码或导入 CSV。
