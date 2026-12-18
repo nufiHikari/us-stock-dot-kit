@@ -162,43 +162,48 @@ class YahooAdapterTests(NewsTestCase):
         self.assertEqual(news_mod._yahoo_symbol("BRK.B"), "BRK-B")
 
 
-class AlpacaAdapterTests(NewsTestCase):
-    def test_mapping_and_headers(self):
-        now = _utc_now()
-        payload = {
-            "news": [
-                {
-                    "id": 101,
-                    "headline": "NVIDIA wins contract",
-                    "summary": "A large contract",
-                    "author": "staff",
-                    "created_at": _iso(now - timedelta(hours=1)),
-                    "updated_at": _iso(now - timedelta(hours=1)),
-                    "url": "https://example.com/alpaca/1",
-                    "symbols": ["NVDA", "AMD"],
-                    "source": "benzinga",
-                    "images": [
-                        {"size": "large", "url": "https://example.com/large.jpg"},
-                        {"size": "small", "url": "https://example.com/small.jpg"},
-                    ],
-                }
-            ]
-        }
-        fake = _FakeClient(get_handler=lambda *_: _FakeResponse(200, json_data=payload))
-        with patch.dict(os.environ, {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"}, clear=True), patch.object(
-            news_mod.httpx, "Client", return_value=fake
+class RemovedAlpacaNewsTests(NewsTestCase):
+    def test_provider_registration_and_priority_are_removed(self):
+        self.assertNotIn("alpaca", news_mod.NEWS_PROVIDERS)
+        self.assertNotIn("alpaca", news_mod.PROVIDER_PRIORITY)
+        self.assertNotIn("alpaca", news_mod.DEFAULT_SOURCES)
+        self.assertFalse(hasattr(news_mod, "_fetch_alpaca"))
+
+    def test_shared_keys_do_not_enter_news_settings(self):
+        with patch.dict(
+            os.environ,
+            {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"},
+            clear=True,
         ):
-            result = news_mod.fetch_news("NVDA", sources=["alpaca"], refresh=True, with_sentiment=False)
-        item = result["items"][0]
-        self.assertEqual(item["id"], "alpaca:101")
-        self.assertEqual(item["headline"], "NVIDIA wins contract")
-        self.assertEqual(item["related"], ["AMD"])
-        self.assertEqual(item["image"], "https://example.com/small.jpg")
-        call = fake.calls[0]
-        self.assertEqual(call[1], "https://data.alpaca.markets/v1beta1/news")
-        self.assertEqual(call[2]["APCA-API-KEY-ID"], "key")
-        self.assertEqual(call[3]["symbols"], "NVDA")
-        self.assertEqual(call[3]["include_content"], "false")
+            settings = news_mod.get_news_settings()
+        self.assertNotIn("alpaca_api_key", settings)
+        self.assertNotIn("alpaca_api_secret", settings)
+
+    def test_legacy_sources_with_alpaca_keep_other_choices(self):
+        with patch.dict(os.environ, {"NEWS_SOURCES": "yahoo,alpaca,finnhub"}, clear=True):
+            self.assertEqual(news_mod.get_news_settings()["sources"], ["yahoo", "finnhub"])
+        with patch.dict(os.environ, {"NEWS_SOURCES": "shuji, alpaca"}, clear=True):
+            self.assertEqual(news_mod.get_news_settings()["sources"], ["shuji"])
+
+    def test_legacy_only_alpaca_falls_back_to_defaults_without_shuji(self):
+        with patch.dict(os.environ, {"NEWS_SOURCES": "alpaca"}, clear=True):
+            settings = news_mod.get_news_settings()
+        self.assertEqual(settings["sources"], list(news_mod.DEFAULT_SOURCES))
+        self.assertNotIn("shuji", settings["sources"])
+
+    def test_explicit_alpaca_source_is_ignored_without_http(self):
+        fake = MagicMock()
+        with patch.dict(
+            os.environ,
+            {"ALPACA_API_KEY": "key", "ALPACA_API_SECRET": "secret"},
+            clear=True,
+        ), patch.object(news_mod.httpx, "Client", fake):
+            result = news_mod.fetch_news(
+                "NVDA", sources=["alpaca"], refresh=True, with_sentiment=False
+            )
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["meta"]["sources"], {})
+        fake.assert_not_called()
 
 
 class FinnhubAdapterTests(NewsTestCase):
@@ -378,19 +383,19 @@ class SecAdapterTests(NewsTestCase):
 class DedupeTests(NewsTestCase):
     def test_same_url_with_tracking_params_merges_and_prefers_priority(self):
         now = _utc_now()
-        alpaca = _raw_item(
-            provider="alpaca", providers=["alpaca"], summary="",
-            url="https://www.reuters.com/x?utm_source=alpaca&guccounter=1", published_at=_iso(now),
+        finnhub = _raw_item(
+            provider="finnhub", providers=["finnhub"], summary="",
+            url="https://www.reuters.com/x?utm_source=finnhub&guccounter=1", published_at=_iso(now),
         )
         yahoo = _raw_item(
             provider="yahoo", providers=["yahoo"], summary="Details", image="https://img/x.jpg",
             url="https://reuters.com/x/", published_at=_iso(now - timedelta(minutes=10)),
             related=["AMD"],
         )
-        merged = news_mod._dedupe([yahoo, alpaca])
+        merged = news_mod._dedupe([yahoo, finnhub])
         self.assertEqual(len(merged), 1)
-        self.assertEqual(merged[0]["provider"], "alpaca")
-        self.assertEqual(merged[0]["providers"], ["alpaca", "yahoo"])
+        self.assertEqual(merged[0]["provider"], "finnhub")
+        self.assertEqual(merged[0]["providers"], ["finnhub", "yahoo"])
         self.assertEqual(merged[0]["summary"], "Details")
         self.assertEqual(merged[0]["image"], "https://img/x.jpg")
         self.assertEqual(merged[0]["related"], ["AMD"])
@@ -439,16 +444,16 @@ class DedupeTests(NewsTestCase):
 class ProviderFailureTests(NewsTestCase):
     def test_one_provider_failure_isolated(self):
         now = _utc_now()
-        good = _raw_item(id="alpaca:1", provider="alpaca", providers=["alpaca"], published_at=_iso(now))
+        good = _raw_item(id="finnhub:1", provider="finnhub", providers=["finnhub"], published_at=_iso(now))
 
         def boom(*args, **kwargs):
             raise RuntimeError("boom")
 
-        with patch.dict(news_mod.NEWS_PROVIDERS, {"yahoo": boom, "alpaca": lambda *a, **k: [good]}):
-            result = news_mod.fetch_news("ISOL", sources=["yahoo", "alpaca"], refresh=True, with_sentiment=False)
+        with patch.dict(news_mod.NEWS_PROVIDERS, {"yahoo": boom, "finnhub": lambda *a, **k: [good]}):
+            result = news_mod.fetch_news("ISOL", sources=["yahoo", "finnhub"], refresh=True, with_sentiment=False)
         self.assertEqual(result["meta"]["sources"]["yahoo"]["status"], "error")
         self.assertIn("boom", result["meta"]["sources"]["yahoo"]["error"])
-        self.assertEqual(result["meta"]["sources"]["alpaca"]["status"], "ok")
+        self.assertEqual(result["meta"]["sources"]["finnhub"]["status"], "ok")
         self.assertEqual(len(result["items"]), 1)
 
     def test_provider_timeout_marked_error(self):
@@ -467,11 +472,11 @@ class ProviderFailureTests(NewsTestCase):
 class BlockedSourceTests(NewsTestCase):
     def test_403_is_unavailable_and_not_retried(self):
         fake = _FakeClient(get_handler=lambda *_: _FakeResponse(403, text="forbidden"))
-        with patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_API_SECRET": "s"}, clear=True), patch.object(
+        with patch.dict(os.environ, {"FINNHUB_API_KEY": "k"}, clear=True), patch.object(
             news_mod.httpx, "Client", return_value=fake
         ):
-            result = news_mod.fetch_news("BLOCK", sources=["alpaca"], refresh=True, with_sentiment=False)
-        meta = result["meta"]["sources"]["alpaca"]
+            result = news_mod.fetch_news("BLOCK", sources=["finnhub"], refresh=True, with_sentiment=False)
+        meta = result["meta"]["sources"]["finnhub"]
         self.assertEqual(meta["status"], "unavailable")
         self.assertIn("403", meta["error"])
         self.assertEqual(len(fake.calls), 1)
@@ -510,10 +515,8 @@ class MissingKeyTests(NewsTestCase):
         fake = MagicMock()
         with patch.dict(os.environ, {}, clear=True), patch.object(news_mod.httpx, "Client", fake):
             result = news_mod.fetch_news(
-                "NOKEY", sources=["alpaca", "finnhub"], refresh=True, with_sentiment=False
+                "NOKEY", sources=["finnhub"], refresh=True, with_sentiment=False
             )
-        self.assertEqual(result["meta"]["sources"]["alpaca"]["status"], "skipped")
-        self.assertIn("Alpaca", result["meta"]["sources"]["alpaca"]["error"])
         self.assertEqual(result["meta"]["sources"]["finnhub"]["status"], "skipped")
         self.assertIn("Finnhub", result["meta"]["sources"]["finnhub"]["error"])
         fake.assert_not_called()
@@ -595,6 +598,28 @@ class ShujiProviderTests(NewsTestCase):
         self.assertEqual(result["message"], "凭证有效")
         probe.assert_called_once()
 
+    def test_shuji_returned_alpaca_sourced_item_is_not_filtered(self):
+        record = shuji_mod.ShujiRecord(
+            id=77,
+            grp="cn_hk",
+            source="Alpaca",
+            title="英伟达与 Alpaca 相关快讯",
+            summary="",
+            url="",
+            published=_utc_now().replace(microsecond=0),
+            first_seen=_utc_now().replace(microsecond=0),
+            lang="zh",
+        )
+        with patch.dict(os.environ, {"SHUJI_API_KEY": "k"}, clear=True), patch.object(
+            news_mod, "_company_name", return_value=None
+        ), patch.object(shuji_mod, "fetch_items", return_value=[record]), patch.object(
+            shuji_mod, "coverage_note", return_value=""
+        ):
+            result = news_mod.fetch_news("NVDA", sources=["shuji"], refresh=True, with_sentiment=False)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["provider"], "shuji")
+        self.assertEqual(result["items"][0]["source"], "Alpaca")
+
     def test_worker_pool_covers_every_enabled_source(self):
         real = concurrent.futures.ThreadPoolExecutor
         captured = {}
@@ -609,6 +634,135 @@ class ShujiProviderTests(NewsTestCase):
         ):
             news_mod.fetch_news("POOL", sources=list(providers), refresh=True, with_sentiment=False)
         self.assertGreaterEqual(captured.get("max_workers", 0), 6)
+
+    def test_rag_mode_uses_rag_endpoint_without_sse_fallback(self):
+        record = self._record()
+        env = {"RADAR_API_KEY": "radar-key", "SHUJI_API_KEY": "old-key", "SHUJI_MODE": "rag"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE buffer")
+        ), patch.object(shuji_mod, "fetch_rag_items", return_value=[record]) as rag:
+            result = news_mod.fetch_news(
+                "NVDA", days=3, sources=["shuji"], refresh=True, with_sentiment=False
+            )
+        meta = result["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "ok")
+        self.assertEqual(meta["count"], 1)
+        self.assertIn("RAG", meta["note"])
+        self.assertNotIn("本地缓冲", meta["note"])
+        item = result["items"][0]
+        self.assertEqual(item["provider"], "shuji")
+        self.assertEqual(item["retrieval"], "rag")
+        rag.assert_called_once()
+        self.assertEqual(rag.call_args.args[3]["radar_api_key"], "radar-key")
+
+    def test_rag_empty_is_ok_while_schema_and_auth_errors_are_distinct(self):
+        env = {"RADAR_API_KEY": "k", "SHUJI_MODE": "rag"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE")
+        ), patch.object(shuji_mod, "fetch_rag_items", return_value=[]):
+            empty = news_mod.fetch_news(
+                "NVDA", days=3, sources=["shuji"], refresh=True, with_sentiment=False
+            )
+        meta = empty["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "ok")
+        self.assertEqual(meta["count"], 0)
+        self.assertIn("0 条", meta["note"])
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE")
+        ), patch.object(
+            shuji_mod, "fetch_rag_items", side_effect=shuji_mod.ShujiResponseError("results 结构未知")
+        ):
+            broken = news_mod.fetch_news(
+                "NVDA", days=3, sources=["shuji"], refresh=True, with_sentiment=False
+            )
+        meta = broken["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "error")
+        self.assertEqual(meta["count"], 0)
+        self.assertIn("结构未知", meta["error"])
+
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE")
+        ), patch.object(
+            shuji_mod,
+            "fetch_rag_items",
+            side_effect=shuji_mod.ShujiAuthError("薯鸡 API Key 无效或已失效，请检查密钥"),
+        ):
+            auth = news_mod.fetch_news(
+                "NVDA", days=3, sources=["shuji"], refresh=True, with_sentiment=False
+            )
+        meta = auth["meta"]["sources"]["shuji"]
+        self.assertEqual(meta["status"], "unavailable")
+        self.assertIn("检查密钥", meta["error"])
+
+    def test_rag_bypasses_shuji_and_merged_cache_but_keeps_other_source_cache(self):
+        now = _utc_now().replace(microsecond=0)
+        yahoo_calls = []
+
+        def yahoo_provider(symbol, start, end, settings):
+            yahoo_calls.append(1)
+            return [
+                _raw_item(
+                    id="yahoo:rag-cache",
+                    provider="yahoo",
+                    providers=["yahoo"],
+                    headline="NVIDIA update",
+                    published_at=_iso(now),
+                )
+            ]
+
+        env = {"RADAR_API_KEY": "k", "SHUJI_MODE": "rag"}
+        providers = dict(news_mod.NEWS_PROVIDERS, yahoo=yahoo_provider)
+        with patch.dict(os.environ, env, clear=True), patch.dict(
+            news_mod.NEWS_PROVIDERS, providers
+        ), patch.object(shuji_mod, "fetch_rag_items", return_value=[self._record()]) as rag, patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE")
+        ):
+            first = news_mod.fetch_news(
+                "RAGX", days=3, sources=["shuji", "yahoo"], with_sentiment=False
+            )
+            second = news_mod.fetch_news(
+                "RAGX", days=3, sources=["shuji", "yahoo"], with_sentiment=False
+            )
+        self.assertEqual(len(yahoo_calls), 1)  # 非薯鸡单源缓存保留
+        self.assertEqual(rag.call_count, 2)  # RAG 不读缓存
+        self.assertFalse(first["meta"]["cached"])
+        self.assertFalse(second["meta"]["cached"])
+        self.assertEqual(second["meta"]["sources"]["yahoo"]["note"], "缓存")
+        self.assertIsNone(news_mod._cache_get(("news", "shuji", "RAGX", 3)))
+        self.assertIsNone(news_mod._cache_get(("news", "merged", "RAGX", 3, ("shuji", "yahoo"))))
+        cached_result = news_mod._cache_get(("news", "merged-non-rag", "RAGX", 3, ("yahoo",)))
+        self.assertEqual([item["provider"] for item in cached_result["items"]], ["yahoo"])
+        self.assertNotIn("shuji", cached_result["meta"]["sources"])
+
+    def test_cached_news_items_reads_non_rag_subset_in_mixed_mode(self):
+        now = _utc_now().replace(microsecond=0)
+
+        def yahoo_provider(symbol, start, end, settings):
+            return [
+                _raw_item(
+                    id="yahoo:mixed-cache",
+                    provider="yahoo",
+                    providers=["yahoo"],
+                    headline="NVIDIA update",
+                    published_at=_iso(now),
+                )
+            ]
+
+        env = {
+            "RADAR_API_KEY": "k",
+            "SHUJI_MODE": "rag",
+            "NEWS_SOURCES": "shuji,yahoo",
+        }
+        providers = dict(news_mod.NEWS_PROVIDERS, yahoo=yahoo_provider)
+        with patch.dict(os.environ, env, clear=True), patch.dict(
+            news_mod.NEWS_PROVIDERS, providers
+        ), patch.object(shuji_mod, "fetch_rag_items", return_value=[self._record()]), patch.object(
+            shuji_mod, "fetch_items", side_effect=AssertionError("no SSE")
+        ):
+            news_mod.fetch_news("RAGC", days=7, with_sentiment=False)
+            cached = web_server._cached_news_items("RAGC")
+        self.assertEqual([item["provider"] for item in cached], ["yahoo"])
 
 
 class CacheTests(NewsTestCase):
@@ -662,6 +816,7 @@ class ProviderTestEndpointTests(NewsTestCase):
 
     def test_unknown_provider(self):
         self.assertFalse(news_mod.test_news_provider("unknown")["ok"])
+        self.assertFalse(news_mod.test_news_provider("alpaca")["ok"])
 
 
 class FormatMarkdownTests(NewsTestCase):
@@ -902,6 +1057,8 @@ class NewsApiTests(unittest.TestCase):
 
     def test_config_masks_keys_and_configured_flags(self):
         env = {
+            "ALPACA_API_KEY": "shared-key",
+            "ALPACA_API_SECRET": "shared-secret",
             "FINNHUB_API_KEY": "abcdef123456",
             "SHUJI_API_KEY": "etr_test_key_abcdefghijklmnopqrstuvwxyz",
             "REDDIT_CLIENT_ID": "reddit-client-id-value",
@@ -913,12 +1070,29 @@ class NewsApiTests(unittest.TestCase):
         self.assertEqual(body["news"]["finnhub_api_key"], "abcd...3456")
         self.assertNotEqual(body["news"]["shuji_api_key"], "etr_test_key_abcdefghijklmnopqrstuvwxyz")
         self.assertEqual(body["news"]["shuji_max_items"], 12)
+        self.assertNotIn("alpaca", body["providers"])
         self.assertNotEqual(body["social"]["reddit_client_id"], "reddit-client-id-value")
         self.assertNotEqual(body["llm"]["api_key"], "llm-key-value")
         self.assertTrue(body["providers"]["finnhub"]["configured"])
         self.assertTrue(body["providers"]["shuji"]["configured"])
         self.assertTrue(body["providers"]["reddit"]["configured"])
         self.assertTrue(body["providers"]["yahoo"]["configured"])
+
+    def test_config_post_ignores_removed_alpaca_source(self):
+        with patch.object(web_server, "_persist_env_updates") as persist:
+            self.client.post(
+                "/api/news/config",
+                json={"news_sources": "yahoo,alpaca,finnhub"},
+            )
+        self.assertEqual(persist.call_args.args[0]["NEWS_SOURCES"], "yahoo,finnhub")
+        with patch.object(web_server, "_persist_env_updates") as persist:
+            self.client.post("/api/news/config", json={"news_sources": "alpaca"})
+        updates = persist.call_args.args[0]
+        self.assertEqual(updates["NEWS_SOURCES"], ",".join(web_server.DEFAULT_SOURCES))
+        self.assertNotIn("shuji", updates["NEWS_SOURCES"])
+        with patch.object(web_server, "_persist_env_updates") as persist:
+            self.client.post("/api/news/config", json={"news_sources": "shuji"})
+        self.assertEqual(persist.call_args.args[0]["NEWS_SOURCES"], "shuji")
 
     def test_config_post_clear_and_clamp(self):
         with patch.object(web_server, "_persist_env_updates") as persist:
@@ -951,6 +1125,33 @@ class NewsApiTests(unittest.TestCase):
             self.client.post("/api/news/config", json={"finnhub_api_key": ""})
         persist2.assert_not_called()
 
+    def test_shuji_rag_config_mode_and_radar_key(self):
+        env = {
+            "RADAR_API_KEY": "radar-secret-value-123456",
+            "SHUJI_API_KEY": "shuji-secret-value-abcdef",
+            "SHUJI_MODE": "RAG",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            body = self.client.get("/api/news/config").json()
+        self.assertEqual(body["news"]["shuji_mode"], "rag")
+        self.assertEqual(body["providers"]["shuji"]["mode"], "rag")
+        self.assertTrue(body["providers"]["shuji"]["configured"])
+        self.assertNotEqual(body["news"]["radar_api_key"], "radar-secret-value-123456")
+        self.assertNotEqual(body["news"]["shuji_api_key"], "radar-secret-value-123456")
+        self.assertNotEqual(body["news"]["shuji_api_key"], "shuji-secret-value-abcdef")
+        with patch.object(web_server, "_persist_env_updates") as persist:
+            response = self.client.post(
+                "/api/news/config",
+                json={"radar_api_key": "new-radar-secret", "shuji_mode": "RAG"},
+            )
+        self.assertEqual(response.status_code, 200)
+        updates = persist.call_args.args[0]
+        self.assertEqual(updates["RADAR_API_KEY"], "new-radar-secret")
+        self.assertEqual(updates["SHUJI_MODE"], "rag")
+        with patch.object(web_server, "_persist_env_updates") as persist2:
+            self.client.post("/api/news/config", json={"shuji_mode": "unknown"})
+        self.assertEqual(persist2.call_args.args[0]["SHUJI_MODE"], "sse")
+
     def test_news_test_endpoints(self):
         with patch.object(
             web_server, "test_news_provider", return_value={"ok": True, "message": "已获取 3 条", "count": 3}
@@ -964,6 +1165,7 @@ class NewsApiTests(unittest.TestCase):
             response = self.client.post("/api/news/test", json={"provider": "reddit"})
         self.assertFalse(response.json()["ok"])
         self.assertEqual(self.client.post("/api/news/test", json={"provider": "unknown"}).status_code, 422)
+        self.assertEqual(self.client.post("/api/news/test", json={"provider": "alpaca"}).status_code, 422)
 
     def test_news_test_llm_probe(self):
         cfg = {"provider": "openai", "api_key": "k", "model": "m", "is_local_agent": False}
@@ -997,6 +1199,42 @@ class NewsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         apply_cached.assert_called_once()
         schedule.assert_called_once()
+        summarize.assert_not_called()
+
+    def test_auto_summary_excludes_rag_items_from_cache_and_schedule(self):
+        env = {
+            "NEWS_LLM_SUMMARY": "true",
+            "NEWS_LLM_PROVIDER": "openai",
+            "NEWS_LLM_API_KEY": "k",
+            "NEWS_LLM_MODEL": "gpt-4o-mini",
+        }
+        payload = _news_payload()
+        payload["items"][0]["provider"] = "shuji"
+        payload["items"][0]["providers"] = ["shuji"]
+        payload["items"][0]["retrieval"] = "rag"
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            web_server, "fetch_news", return_value=payload
+        ), patch.object(
+            web_server, "apply_cached_summaries", return_value=0
+        ) as apply_cached, patch.object(web_server, "_schedule_news_summary") as schedule:
+            response = self.client.get("/api/news", params={"symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        # 列表里仍有非 RAG 条目时，只把非 RAG 子集交给缓存/后台摘要；这里仅验证 RAG 条目本身不进入
+        self.assertEqual(
+            [item["id"] for call in apply_cached.call_args_list for item in call.args[0]],
+            [item["id"] for item in payload["items"] if item.get("retrieval") != "rag"],
+        )
+        if schedule.called:
+            scheduled_ids = [item["id"] for item in schedule.call_args.args[1]]
+            self.assertNotIn(payload["items"][0]["id"], scheduled_ids)
+
+    def test_schedule_news_summary_skips_rag_only_results(self):
+        cfg = {"provider": "openai", "api_key": "k", "model": "m", "is_local_agent": False}
+        rag_item = _raw_item(id="shuji:rag-only", provider="shuji", providers=["shuji"], retrieval="rag")
+        before = dict(web_server._NEWS_SUMMARY_TASKS)
+        with patch.object(web_server, "summarize_news") as summarize:
+            web_server._schedule_news_summary("NVDA", [rag_item], cfg)
+        self.assertEqual(web_server._NEWS_SUMMARY_TASKS, before)
         summarize.assert_not_called()
 
 

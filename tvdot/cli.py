@@ -18,12 +18,13 @@ from tvdot.alerts import (
 )
 from tvdot.analyze import analyze_symbol, format_analysis_markdown
 from tvdot.backtest import BACKTEST_STRATEGIES, format_backtest_markdown, run_backtest
+from tvdot import shuji as shuji_feed
 from tvdot import watchlist as watchlist_store
 from tvdot.chart import render_lightweight_html, render_plotly_html, render_png_chart
 from tvdot.indicators import compute_indicators, compute_signal_summary, sanitize_records
 from tvdot.market_data import UNIVERSES, fetch_ohlcv
 from tvdot.moomoo_sync import fetch_moomoo_watchlist, get_moomoo_settings, test_moomoo_connection
-from tvdot.news import fetch_news, format_news_markdown
+from tvdot.news import fetch_news, format_news_markdown, get_news_settings
 from tvdot.screener import STRATEGIES, format_screen_markdown, screen_us_stocks
 from tvdot.sentiment import build_sentiment_index
 from tvdot.social import fetch_social, format_social_markdown
@@ -485,6 +486,58 @@ def _cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_shuji(args: argparse.Namespace) -> int:
+    if getattr(args, "shuji_cmd", None) != "subscribe":
+        return 2
+    settings = get_news_settings()
+    api_key = shuji_feed.resolve_api_key(settings)
+    if not api_key:
+        print("未配置 RADAR_API_KEY 或 SHUJI_API_KEY，无法订阅薯鸡实时新闻。", file=sys.stderr)
+        return 1
+
+    def emit(record: shuji_feed.ShujiRecord) -> None:
+        if args.json:
+            payload = {
+                "id": record.id,
+                "grp": record.grp,
+                "source": record.source,
+                "title": record.title,
+                "summary": record.summary,
+                "url": record.url,
+                "published_at": record.published.isoformat().replace("+00:00", "Z"),
+                "first_seen_at": record.first_seen.isoformat().replace("+00:00", "Z"),
+                "lang": record.lang,
+                "halt_symbol": record.halt_symbol,
+            }
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            stamp = record.published.strftime("%Y-%m-%d %H:%M:%S UTC")
+            print(f"[{stamp}] {record.title} · {record.source}", flush=True)
+
+    def notice(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)
+
+    try:
+        shuji_feed.subscribe(
+            api_key,
+            emit,
+            last_event_id=args.last_event_id,
+            max_events=args.max_events,
+            on_notice=notice,
+        )
+    except KeyboardInterrupt:
+        return 130
+    except (
+        shuji_feed.ShujiNotConfigured,
+        shuji_feed.ShujiAuthError,
+        shuji_feed.ShujiUnavailable,
+        shuji_feed.ShujiResponseError,
+    ) as exc:
+        print(f"薯鸡实时订阅已停止：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tvdot",
@@ -594,11 +647,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wl_monitor.set_defaults(func=_cmd_watchlist_monitor)
 
     # news
-    p_news = sub.add_parser("news", help="Aggregate Yahoo/Alpaca/Finnhub/Google/SEC/薯鸡 news for a US stock")
+    p_news = sub.add_parser("news", help="Aggregate Yahoo/Finnhub/Google/SEC/薯鸡 news for a US stock")
     p_news.add_argument("symbol", nargs="?", help="US ticker symbol (e.g. NVDA)")
     p_news.add_argument("--days", type=int, default=None, help="Lookback days (default: NEWS_DEFAULT_DAYS, max 30)")
     p_news.add_argument("--limit", type=int, default=None, help="Max merged items (default: NEWS_DEFAULT_LIMIT)")
-    p_news.add_argument("--sources", default=None, help="Comma-separated sources: yahoo,alpaca,finnhub,google,sec,shuji")
+    p_news.add_argument("--sources", default=None, help="Comma-separated sources: yahoo,finnhub,google,sec,shuji")
     p_news.add_argument("--refresh", action="store_true", help="Bypass cache")
     p_news.add_argument("--zh", action="store_true", help="Generate Chinese summaries with the configured LLM")
     p_news.add_argument("--watchlist", nargs="?", const="", default=None, metavar="GROUP", help="Fetch top 3 headlines for up to 20 watchlist symbols")
@@ -676,6 +729,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--out", default="outputs")
     p_an.add_argument("--json", action="store_true")
     p_an.set_defaults(func=_cmd_analyze)
+
+    # shuji realtime subscription (independent CLI entry; never persists messages)
+    p_shuji = sub.add_parser("shuji", help="薯鸡 Bot realtime news subscription (SSE, reconnect, no storage)")
+    shuji_sub = p_shuji.add_subparsers(dest="shuji_cmd", required=True)
+    p_shuji_sub = shuji_sub.add_parser(
+        "subscribe", help="Keep a long-lived SSE subscription with heartbeat handling and Last-Event-ID resume"
+    )
+    p_shuji_sub.add_argument(
+        "--last-event-id", type=int, default=None, help="Resume after this event id (default: latest only)"
+    )
+    p_shuji_sub.add_argument("--json", action="store_true", help="Print one JSON object per line")
+    p_shuji_sub.add_argument(
+        "--max-events", type=int, default=None, help="Stop after N processed records (debugging/testing)"
+    )
+    p_shuji_sub.set_defaults(func=_cmd_shuji)
 
     # web
     p_web = sub.add_parser("web", help="Launch local TradingView-style Web Workstation + AI Agent")

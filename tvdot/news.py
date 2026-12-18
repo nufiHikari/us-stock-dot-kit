@@ -1,4 +1,4 @@
-"""Individual stock news aggregation across Yahoo, Alpaca, Finnhub, Google News and SEC EDGAR."""
+"""Individual stock news aggregation across Yahoo, Finnhub, Google News, SEC EDGAR and Shuji."""
 
 from __future__ import annotations
 
@@ -20,14 +20,16 @@ import xml.etree.ElementTree as ET
 import httpx
 import yfinance as yf
 
-from tvdot.market_data import _cache_get, _cache_set, get_data_source_settings, get_fundamentals
+from tvdot.market_data import _cache_get, _cache_set, get_fundamentals
 from tvdot import shuji as shuji_feed
 
 # 薯鸡（shuji）需要 API Key，默认不启用：用户在设置里勾选或写入 NEWS_SOURCES 后才请求。
-DEFAULT_SOURCES = ("yahoo", "alpaca", "finnhub", "google", "sec")
-PROVIDER_PRIORITY = {"alpaca": 0, "finnhub": 1, "yahoo": 2, "google": 3, "shuji": 4}
+DEFAULT_SOURCES = ("yahoo", "finnhub", "google", "sec")
+PROVIDER_PRIORITY = {"finnhub": 1, "yahoo": 2, "google": 3, "shuji": 4}
 # 这些源的编辑约定允许没有原文链接（薯鸡的「快讯八合一」天然无 URL）；其余源仍必须有 http(s) 链接。
 URL_OPTIONAL_PROVIDERS = frozenset({"shuji"})
+RAG_RETRIEVAL = "rag"
+MERGED_NON_RAG_CACHE_PREFIX = "merged-non-rag"
 SEC_FORMS = {
     "8-K", "10-Q", "10-K", "6-K", "20-F", "S-1", "4", "SC 13D", "SC 13G", "144", "DEF 14A",
 }
@@ -142,12 +144,21 @@ def _split_csv(value: Any, default: list[str]) -> list[str]:
     return [part.strip().lower() for part in raw.split(",") if part.strip()]
 
 
+def is_rag_item(item: Any) -> bool:
+    """RAG 检索得到的条目（包含合并后仍带标记的条目）；下游缓存据此隔离。"""
+    return isinstance(item, dict) and item.get("retrieval") == RAG_RETRIEVAL
+
+
 def get_news_settings() -> dict[str, Any]:
-    data_settings = get_data_source_settings()
     sources = [src for src in _split_csv(os.getenv("NEWS_SOURCES"), list(DEFAULT_SOURCES)) if src in NEWS_PROVIDERS]
     if not sources:
         sources = list(DEFAULT_SOURCES)
     sec_user_agent = os.getenv("SEC_USER_AGENT", "").strip()
+    radar_api_key = os.getenv("RADAR_API_KEY", "").strip()
+    shuji_api_key = os.getenv("SHUJI_API_KEY", "").strip()
+    shuji_mode = os.getenv("SHUJI_MODE", shuji_feed.MODE_SSE).strip().lower()
+    if shuji_mode not in shuji_feed.SHUJI_MODES:
+        shuji_mode = shuji_feed.MODE_SSE
     return {
         "sources": sources,
         "default_days": _clamp_int(os.getenv("NEWS_DEFAULT_DAYS"), 7, 1, 30),
@@ -157,11 +168,12 @@ def get_news_settings() -> dict[str, Any]:
         "finnhub_api_key": os.getenv("FINNHUB_API_KEY", "").strip(),
         "sec_user_agent": sec_user_agent or DEFAULT_SEC_USER_AGENT,
         "sec_user_agent_custom": bool(sec_user_agent),
-        "alpaca_api_key": data_settings.get("alpaca_api_key", ""),
-        "alpaca_api_secret": data_settings.get("alpaca_api_secret", ""),
         "sentiment_engine": os.getenv("NEWS_SENTIMENT_ENGINE", "lexicon").strip().lower() or "lexicon",
         "llm_summary": _env_bool("NEWS_LLM_SUMMARY", False),
-        "shuji_api_key": os.getenv("SHUJI_API_KEY", "").strip(),
+        "radar_api_key": radar_api_key,
+        # 兼容旧调用方与配置页：该字段始终是生效 Key（RADAR_API_KEY 优先）。
+        "shuji_api_key": radar_api_key or shuji_api_key,
+        "shuji_mode": shuji_mode,
         "shuji_max_items": _clamp_int(
             os.getenv("SHUJI_MAX_ITEMS"), shuji_feed.MAX_ITEMS_DEFAULT, 1, shuji_feed.MAX_ITEMS_CAP
         ),
@@ -374,64 +386,6 @@ def _fetch_yahoo(symbol: str, start: datetime, end: datetime, settings: dict[str
                 summary=summary,
                 url=url,
                 source=publisher or "Yahoo Finance",
-                published=published,
-                related=related,
-                image=image,
-            )
-        )
-    return items
-
-
-def _fetch_alpaca(symbol: str, start: datetime, end: datetime, settings: dict[str, Any]) -> list[dict[str, Any]]:
-    api_key = str(settings.get("alpaca_api_key") or "").strip()
-    api_secret = str(settings.get("alpaca_api_secret") or "").strip()
-    if not api_key or not api_secret:
-        raise _SourceSkipped("未配置 Alpaca Key")
-    headers = {"APCA-API-KEY-ID": api_key, "APCA-API-SECRET-KEY": api_secret}
-    params = {
-        "symbols": symbol,
-        "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "limit": 50,
-        "sort": "desc",
-        "include_content": "false",
-    }
-    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
-        resp = client.get("https://data.alpaca.markets/v1beta1/news", headers=headers, params=params)
-    blocked = _check_blocked(resp)
-    if blocked:
-        raise _SourceUnavailable(blocked)
-    resp.raise_for_status()
-    data = resp.json() or {}
-    entries = data.get("news") if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        entries = []
-    items: list[dict[str, Any]] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        published = _parse_datetime_utc(entry.get("created_at") or entry.get("updated_at"))
-        if published is None or not str(entry.get("headline") or "").strip():
-            continue
-        images = entry.get("images") if isinstance(entry.get("images"), list) else []
-        image = None
-        for candidate in images:
-            if isinstance(candidate, dict) and candidate.get("size") == "small":
-                image = candidate.get("url")
-                break
-        if not image and images and isinstance(images[0], dict):
-            image = images[0].get("url")
-        related = entry.get("symbols") if isinstance(entry.get("symbols"), list) else []
-        items.append(
-            _base_item(
-                provider="alpaca",
-                source_id=entry.get("id"),
-                kind="news",
-                symbol=symbol,
-                headline=entry.get("headline") or "",
-                summary=entry.get("summary") or "",
-                url=entry.get("url") or "",
-                source=entry.get("source") or "Alpaca",
                 published=published,
                 related=related,
                 image=image,
@@ -725,47 +679,54 @@ def _fetch_sec(symbol: str, start: datetime, end: datetime, settings: dict[str, 
     return items
 
 
+def _shuji_item(symbol: str, record: Any, *, rag: bool = False) -> dict[str, Any]:
+    item = _base_item(
+        provider="shuji",
+        source_id=record.id,
+        kind="news",
+        symbol=symbol,
+        headline=record.title,
+        summary=record.summary,
+        url=record.url,
+        source=record.source,
+        published=record.published,
+        lang=record.lang,
+    )
+    if rag:
+        item["retrieval"] = RAG_RETRIEVAL
+    return item
+
+
 def _fetch_shuji(
     symbol: str, start: datetime, end: datetime, settings: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """薯鸡是全局中文新闻流：叶子模块维护本地缓冲，这里只做按 symbol 取数与字段包装。"""
-    if not str(settings.get("shuji_api_key") or "").strip():
-        raise _SourceSkipped("未配置 SHUJI_API_KEY")
-    # 英短名只是加分项：最多等 0.5 秒，不能让它把 12 秒的源预算吃光。
-    short_name = _company_name(symbol, timeout=0.5)
+    """薯鸡新闻：默认走 SSE 本地缓冲；显式 shuji_mode=rag 时只按需检索，不自动回退。"""
+    if not shuji_feed.resolve_api_key(settings):
+        raise _SourceSkipped("未配置 SHUJI_API_KEY 或 RADAR_API_KEY")
+    rag_mode = shuji_feed.is_rag_mode(settings)
     try:
-        records = shuji_feed.fetch_items(
-            symbol,
-            start,
-            end,
-            settings,
-            extra_names=[short_name] if short_name else [],
-            refresh=bool(settings.get("refresh")),
-        )
+        if rag_mode:
+            records = shuji_feed.fetch_rag_items(symbol, start, end, settings)
+        else:
+            # 英短名只是加分项：最多等 0.5 秒，不能让它把 12 秒的源预算吃光。
+            short_name = _company_name(symbol, timeout=0.5)
+            records = shuji_feed.fetch_items(
+                symbol,
+                start,
+                end,
+                settings,
+                extra_names=[short_name] if short_name else [],
+                refresh=bool(settings.get("refresh")),
+            )
     except shuji_feed.ShujiNotConfigured as exc:
         raise _SourceSkipped(str(exc)) from None
     except (shuji_feed.ShujiAuthError, shuji_feed.ShujiUnavailable) as exc:
         raise _SourceUnavailable(str(exc)) from None
-    return [
-        _base_item(
-            provider="shuji",
-            source_id=record.id,
-            kind="news",
-            symbol=symbol,
-            headline=record.title,
-            summary=record.summary,
-            url=record.url,
-            source=record.source,
-            published=record.published,
-            lang=record.lang,
-        )
-        for record in records
-    ]
+    return [_shuji_item(symbol, record, rag=rag_mode) for record in records]
 
 
 NEWS_PROVIDERS: dict[str, Callable[[str, datetime, datetime, dict[str, Any]], list[dict[str, Any]]]] = {
     "yahoo": _fetch_yahoo,
-    "alpaca": _fetch_alpaca,
     "finnhub": _fetch_finnhub,
     "google": _fetch_google,
     "sec": _fetch_sec,
@@ -785,8 +746,9 @@ def _run_provider(
 ) -> tuple[str, list[dict[str, Any]], str, int, str]:
     started = time.monotonic()
     cache_key = ("news", provider, symbol, days)
+    bypass_cache = provider == "shuji" and shuji_feed.is_rag_mode(settings)
     try:
-        if not refresh:
+        if not refresh and not bypass_cache:
             cached = _cache_get(cache_key)
             if cached is not None:
                 return ("ok", deepcopy(cached), "", int((time.monotonic() - started) * 1000), "缓存")
@@ -794,7 +756,8 @@ def _run_provider(
         ttl = int(settings.get("cache_ttl_seconds", 300))
         if provider == "google":
             ttl = max(ttl, 600)
-        _cache_set(cache_key, deepcopy(items), ttl)
+        if not bypass_cache:
+            _cache_set(cache_key, deepcopy(items), ttl)
         return ("ok", items, "", int((time.monotonic() - started) * 1000), "")
     except _SourceSkipped as exc:
         return ("skipped", [], str(exc), int((time.monotonic() - started) * 1000), "")
@@ -852,6 +815,8 @@ def _merge_news(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str,
         merged["summary"] = secondary.get("summary") or ""
     if not merged.get("image"):
         merged["image"] = secondary.get("image")
+    if primary.get("retrieval") == RAG_RETRIEVAL or secondary.get("retrieval") == RAG_RETRIEVAL:
+        merged["retrieval"] = RAG_RETRIEVAL
     return merged
 
 
@@ -949,7 +914,8 @@ def fetch_news(
         }
 
     merged_key = ("news", "merged", clean_symbol, clean_days, tuple(sorted(source_list)))
-    if not refresh:
+    rag_shuji = "shuji" in source_list and shuji_feed.is_rag_mode(settings)
+    if not refresh and not rag_shuji:
         cached_result = _cache_get(merged_key)
         if cached_result is not None:
             result = deepcopy(cached_result)
@@ -1001,8 +967,12 @@ def fetch_news(
         if provider == "sec" and not settings.get("sec_user_agent_custom"):
             entry["note"] = "未配置 SEC_USER_AGENT，使用默认 UA；建议配置含邮箱的 UA"
         if provider == "shuji" and status == "ok":
-            # 薯鸡只覆盖本地缓冲里的时间窗；写清楚漏斗才不会让「0 条」看起来像接入坏了。
-            entry["note"] = shuji_feed.coverage_note()
+            if shuji_feed.is_rag_mode(settings):
+                # 空结果也是 ok；错误由 status/error 区分，不混入本地缓冲文案。
+                entry["note"] = f"RAG 按需检索返回 {entry['count']} 条（不读写缓存）"
+            else:
+                # 薯鸡只覆盖本地缓冲里的时间窗；写清楚漏斗才不会让「0 条」看起来像接入坏了。
+                entry["note"] = shuji_feed.coverage_note()
         source_meta[provider] = entry
     for future, provider in futures.items():
         if future in done:
@@ -1040,7 +1010,27 @@ def fetch_news(
             "sources": source_meta,
         },
     }
-    _cache_set(merged_key, deepcopy(result), settings["cache_ttl_seconds"])
+    if rag_shuji:
+        # RAG 结果不进 merged 缓存；混合源时只把非薯鸡条目单独缓存，
+        # 供 _cached_news_items 等只读 merged 的调用方继续复用。
+        non_rag_items = [item for item in merged_items if not is_rag_item(item)]
+        other_sources = tuple(sorted(name for name in source_list if name != "shuji"))
+        if non_rag_items and other_sources:
+            non_rag_key = ("news", MERGED_NON_RAG_CACHE_PREFIX, clean_symbol, clean_days, other_sources)
+            non_rag_result = deepcopy(result)
+            non_rag_result["items"] = deepcopy(non_rag_items)
+            non_rag_result["meta"] = {
+                **dict(non_rag_result.get("meta") or {}),
+                "cached": False,
+                "sources": {
+                    name: entry
+                    for name, entry in ((non_rag_result.get("meta") or {}).get("sources") or {}).items()
+                    if name != "shuji"
+                },
+            }
+            _cache_set(non_rag_key, non_rag_result, settings["cache_ttl_seconds"])
+    else:
+        _cache_set(merged_key, deepcopy(result), settings["cache_ttl_seconds"])
     return result
 
 
@@ -1050,7 +1040,7 @@ def test_news_provider(provider: str, symbol: str = "AAPL") -> dict[str, Any]:
         return {"ok": False, "message": f"未知新闻源: {name}", "count": 0}
     if name == "shuji":
         # 通用「取 5 条」会因当日无命中而误报「没数据」；直接验连接才知道 Key 是否有效。
-        result = shuji_feed.test_connection(get_news_settings())
+        result = shuji_feed.test_connection(get_news_settings(), symbol=symbol)
         return {"ok": bool(result.get("ok")), "message": str(result.get("message") or ""), "count": 0}
     result = fetch_news(symbol, 7, 5, [name], refresh=True, with_sentiment=False)
     meta = (result.get("meta", {}).get("sources") or {}).get(name) or {}

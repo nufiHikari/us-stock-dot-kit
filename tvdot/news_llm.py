@@ -129,6 +129,11 @@ def _parse_json_array(text: Any) -> list[Any] | None:
     return payload if isinstance(payload, list) else None
 
 
+def _is_rag_item(item: dict[str, Any]) -> bool:
+    """RAG 检索条目读写 news_llm 磁盘缓存都必须隔离。"""
+    return item.get("retrieval") == "rag"
+
+
 def _apply_entry(item: dict[str, Any], entry: dict[str, Any]) -> None:
     is_zh = str(item.get("lang") or "en").lower() == "zh"
     if not is_zh:
@@ -139,14 +144,17 @@ def _apply_entry(item: dict[str, Any], entry: dict[str, Any]) -> None:
 
 
 def apply_cached_summaries(items: list[dict], *, model_key: str, cache_path: Path) -> int:
+    targets = [
+        item for item in items if isinstance(item, dict) and not _is_rag_item(item)
+    ]
+    if not targets:
+        return 0
     path = Path(cache_path)
     with _CACHE_LOCK:
         cache = _read_cache_locked(path)
     entries = cache["entries"]
     applied = 0
-    for item in items:
-        if not isinstance(item, dict):
-            continue
+    for item in targets:
         key = f"{model_key}|{item.get('id') or ''}"
         entry = entries.get(key)
         if isinstance(entry, dict):
@@ -166,19 +174,25 @@ async def summarize_news(
     path = Path(cache_path)
     limit = _clamp_int(max_items, 20, 1, 100)
     selected = [item for item in items[:limit] if isinstance(item, dict)]
-    with _CACHE_LOCK:
-        cache = _read_cache_locked(path)
-    entries = cache["entries"]
+    rag_flags = [_is_rag_item(item) for item in selected]
+    cacheable = [item for item, is_rag in zip(selected, rag_flags) if not is_rag]
+    entries: dict[str, Any] = {}
+    cached_indices: set[int] = set()
     cached_count = 0
-    batch: list[dict[str, Any]] = []
-    for item in selected:
-        key = f"{model_key}|{item.get('id') or ''}"
-        entry = entries.get(key)
-        if isinstance(entry, dict):
-            _apply_entry(item, entry)
-            cached_count += 1
-        else:
-            batch.append(item)
+    if cacheable:
+        with _CACHE_LOCK:
+            cache = _read_cache_locked(path)
+        entries = cache["entries"]
+        for index, item in enumerate(selected):
+            if rag_flags[index]:
+                continue
+            key = f"{model_key}|{item.get('id') or ''}"
+            entry = entries.get(key)
+            if isinstance(entry, dict):
+                _apply_entry(item, entry)
+                cached_indices.add(index)
+                cached_count += 1
+    batch = [item for index, item in enumerate(selected) if index not in cached_indices]
     if not batch:
         return {"updated": 0, "cached": cached_count, "failed": 0, "error": ""}
 
@@ -208,6 +222,7 @@ async def summarize_news(
 
     by_index = {index: item for index, item in enumerate(batch, start=1)}
     applied_indices: set[int] = set()
+    updated_cache = False
     created_at = _now().replace(microsecond=0).isoformat().replace("+00:00", "Z")
     for record in parsed:
         if not isinstance(record, dict):
@@ -230,19 +245,22 @@ async def summarize_news(
         item["zh_headline"] = zh_headline
         item["zh_summary"] = zh_summary
         item["llm_label"] = label
-        entries[f"{model_key}|{item.get('id') or ''}"] = {
-            "zh_headline": zh_headline,
-            "zh_summary": zh_summary,
-            "llm_label": label,
-            "created_at": created_at,
-        }
+        if not _is_rag_item(item):
+            entries[f"{model_key}|{item.get('id') or ''}"] = {
+                "zh_headline": zh_headline,
+                "zh_summary": zh_summary,
+                "llm_label": label,
+                "created_at": created_at,
+            }
+            updated_cache = True
         applied_indices.add(index)
 
-    with _CACHE_LOCK:
-        cache = _read_cache_locked(path)
-        cache["entries"].update(entries)
-        cache["entries"] = _prune_entries(cache["entries"])
-        _write_cache_locked(path, cache["entries"])
+    if updated_cache:
+        with _CACHE_LOCK:
+            cache = _read_cache_locked(path)
+            cache["entries"].update(entries)
+            cache["entries"] = _prune_entries(cache["entries"])
+            _write_cache_locked(path, cache["entries"])
     return {
         "updated": len(applied_indices),
         "cached": cached_count,

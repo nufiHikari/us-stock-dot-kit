@@ -664,6 +664,17 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.1); }
 .factor-summary { font-size: 11px; color: var(--muted); line-height: 1.45; }
 
 /* AI Chat Panel */
+#research-workspace {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 32vh;
+  overflow: auto;
+}
+#research-workspace summary { cursor: pointer; }
+#research-workspace textarea { width: 100%; box-sizing: border-box; margin-top: 6px; }
+#research-workspace p { margin: 5px 0; }
+.research-controls { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .copilot-bar {
   display: flex;
   flex-direction: column;
@@ -696,6 +707,43 @@ tr.clickable-row:hover { background: rgba(56, 189, 248, 0.1); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.copilot-provider-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.copilot-provider-label {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.copilot-provider-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 132px;
+  font-size: 10.5px;
+  padding: 2px 4px;
+}
+.copilot-harness-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.copilot-harness-model .copilot-provider-select { max-width: 150px; }
+.copilot-provider-status {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.copilot-provider-status.unverified { color: var(--amber); }
+.copilot-provider-status.error { color: var(--red); }
 
 .chat-messages {
   flex: 1;

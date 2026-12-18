@@ -176,7 +176,7 @@ def us_stock_watchlist(action: str = "list", group: str = "") -> str:
 
 @mcp.tool()
 def us_stock_news(symbol: str, days: int = 7, limit: int = 20) -> str:
-    """Aggregate recent Yahoo/Alpaca/Finnhub/Google News/SEC filings for a US stock (no LLM calls)."""
+    """Aggregate recent Yahoo/Finnhub/Google News/SEC filings for a US stock (no LLM calls)."""
     result = fetch_news(symbol, days, limit)
     markdown = format_news_markdown(result)
     return markdown + "\n\n```json\n" + json.dumps(result, ensure_ascii=False, indent=2) + "\n```"

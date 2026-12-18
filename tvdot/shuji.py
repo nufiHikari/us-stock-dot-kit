@@ -29,13 +29,23 @@ import json
 import re
 import threading
 import time
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import httpx
 
 BASE_URL = "https://la-1.kano520.com"
 STREAM_PATH = "/api/v1/news/stream/"
+RAG_PATH = "/api/v1/rag/search/"
 CONTRACT_VERSION = "2026-12-13"
+
+MODE_SSE = "sse"
+MODE_RAG = "rag"
+SHUJI_MODES = frozenset({MODE_SSE, MODE_RAG})
+RAG_LIMIT_MIN = 1
+RAG_LIMIT_MAX = 15
+RAG_TIMEOUT = httpx.Timeout(8.0, connect=3.0)
+SUBSCRIBE_READ_TIMEOUT = 60.0
+SUBSCRIBE_BACKOFF = 5.0
 
 # 缓冲与节流。冷启动回补 1000 条约 3 秒（实测回放 ~500 条/秒），加上探测与静默判定约 6 秒。
 RING_SIZE = 5000
@@ -269,6 +279,10 @@ class ShujiProtocolError(ShujiUnavailable):
     """续传编号被拒等协议错误：清空游标，下次冷启动。"""
 
 
+class ShujiResponseError(RuntimeError):
+    """RAG 响应结构不符合已知契约（不是网络、鉴权或限流错误）。"""
+
+
 @dataclass(frozen=True)
 class SseFrame:
     id: int | None
@@ -329,8 +343,20 @@ def _fingerprint(api_key: str) -> str:
     return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:8]
 
 
-def _api_key(settings: Mapping[str, Any]) -> str:
+def resolve_api_key(settings: Mapping[str, Any]) -> str:
+    """优先 RADAR_API_KEY，兼容旧 SHUJI_API_KEY；不在错误或日志里回显。"""
+    radar = str(settings.get("radar_api_key") or "").strip()
+    if radar:
+        return radar
     return str(settings.get("shuji_api_key") or "").strip()
+
+
+def _api_key(settings: Mapping[str, Any]) -> str:
+    return resolve_api_key(settings)
+
+
+def is_rag_mode(settings: Mapping[str, Any]) -> bool:
+    return str(settings.get("shuji_mode") or MODE_SSE).strip().lower() == MODE_RAG
 
 
 def reset_state() -> None:
@@ -705,7 +731,7 @@ def _retry_after(response: Any) -> float:
 def _check_response(response: Any) -> None:
     status = int(getattr(response, "status_code", 0) or 0)
     if status in {401, 403}:
-        raise ShujiAuthError("薯鸡 API Key 无效或已失效")
+        raise ShujiAuthError("薯鸡 API Key 无效或已失效，请检查密钥")
     if status == 429:
         raise ShujiUnavailable("薯鸡请求被限流", retry_after=_retry_after(response))
     if status == 400:
@@ -902,7 +928,7 @@ def fetch_items(
     """按 symbol 从共享缓冲里挑新闻；缓冲不足时只返回已有部分。"""
     api_key = _api_key(settings)
     if not api_key:
-        raise ShujiNotConfigured("未配置 SHUJI_API_KEY")
+        raise ShujiNotConfigured("未配置 SHUJI_API_KEY 或 RADAR_API_KEY")
     _ensure_fresh(api_key, refresh)
     with _LOCK:
         snapshot = list(_STATE.items.values())
@@ -926,16 +952,229 @@ def fetch_items(
     return [record for _, _, record in hits[:limit]]
 
 
-def test_connection(settings: Mapping[str, Any], *, timeout: float = 3.0) -> dict[str, Any]:
-    """证明「凭证有效且能建流」，与今天有没有新闻无关；不改缓冲与冷却。"""
+# ---------------------------------------------------------------------------
+# 按需 RAG 检索（POST /api/v1/rag/search/）。不读写本地缓冲，也不缓存结果。
+# ---------------------------------------------------------------------------
+
+RAG_RECORD_FIELDS = frozenset(
+    {
+        "id", "source_name", "grp", "title", "summary", "url",
+        "published_at", "first_seen_at", "matched_keywords", "is_chinese",
+    }
+)
+RAG_STRING_FIELDS = (
+    "source_name", "grp", "title", "summary", "url",
+    "published_at", "first_seen_at", "matched_keywords",
+)
+
+
+def _header_value(response: Any, name: str) -> str:
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return ""
+    try:
+        items = headers.items()
+    except AttributeError:
+        return ""
+    target = name.lower()
+    for key, value in items:
+        if str(key).lower() == target:
+            return str(value)
+    return ""
+
+
+def _rag_payload(
+    query: str,
+    *,
+    keyword: str = "",
+    source: str = "",
+    hours: int | None = None,
+    limit: int = MAX_ITEMS_DEFAULT,
+) -> dict[str, Any]:
+    text = str(query or "").strip()
+    if not text:
+        raise ValueError("RAG 查询 query 不能为空")
+    payload: dict[str, Any] = {
+        "query": text,
+        "limit": _clamp_int(limit, MAX_ITEMS_DEFAULT, RAG_LIMIT_MIN, RAG_LIMIT_MAX),
+    }
+    keyword_text = str(keyword or "").strip()
+    if keyword_text:
+        payload["keyword"] = keyword_text
+    source_text = str(source or "").strip()
+    if source_text:
+        payload["source"] = source_text
+    if hours is not None:
+        try:
+            parsed_hours = int(hours)
+        except (TypeError, ValueError):
+            parsed_hours = 1
+        payload["hours"] = max(1, parsed_hours)
+    return payload
+
+
+def _check_rag_response(response: Any) -> None:
+    status = int(getattr(response, "status_code", 0) or 0)
+    if status in {401, 403}:
+        raise ShujiAuthError("薯鸡 API Key 无效、已失效或未开启 AI，请检查密钥")
+    if status == 429:
+        raise ShujiUnavailable("薯鸡 RAG 请求被限流", retry_after=_retry_after(response))
+    if status in {400, 404, 405, 422}:
+        raise ShujiProtocolError(f"薯鸡 RAG 请求被拒绝（HTTP {status}）")
+    if status >= 500:
+        raise ShujiUnavailable(f"薯鸡 RAG 服务端错误（HTTP {status}）")
+    if status != 200:
+        raise ShujiUnavailable(f"薯鸡 RAG 返回异常状态（HTTP {status}）")
+    content_type = _header_value(response, "content-type").split(";", 1)[0].strip().lower()
+    if content_type != "application/json" and not content_type.endswith("+json"):
+        raise ShujiUnavailable("薯鸡 RAG 返回的不是 JSON 响应")
+
+
+def _post_rag(api_key: str, payload: Mapping[str, Any], *, timeout: Any = None) -> Any:
+    """唯一的 RAG 网络入口；测试替换这里即可完全离线。"""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+    client_timeout = RAG_TIMEOUT if timeout is None else timeout
+    with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
+        response = client.post(BASE_URL + RAG_PATH, headers=headers, json=dict(payload))
+    _check_rag_response(response)
+    try:
+        body = response.json()
+    except ValueError:
+        raise ShujiResponseError("薯鸡 RAG 响应不是有效 JSON") from None
+    return body
+
+
+def _rag_dropped_by_filter(raw: Mapping[str, Any]) -> bool:
+    """识别 normalize_record 的已知过滤（而非未知结构）；避免把契约漂移静默当空结果。"""
+    if str(raw.get("grp") or "").strip() in DROP_GROUPS:
+        return True
+    published = parse_utc(raw.get("published_at"))
+    first_seen = parse_utc(raw.get("first_seen_at")) or published
+    if published is not None and first_seen is not None and published < first_seen - STALE_PUBLISH:
+        return True
+    title = _strip_disclaimer(_clean_text(raw.get("title"), MAX_TITLE))
+    summary = _strip_disclaimer(_clean_text(raw.get("summary"), MAX_SUMMARY))
+    return not _meaningful(derive_title(title, summary) or "")
+
+
+def _parse_rag_results(payload: Any) -> list[ShujiRecord]:
+    """严格校验 RAG 响应外壳，复用 normalize_record 解析单条已知结构。"""
+    if not isinstance(payload, Mapping):
+        raise ShujiResponseError("薯鸡 RAG 响应不是 JSON 对象")
+    if "results" not in payload:
+        raise ShujiResponseError("薯鸡 RAG 响应缺少 results 字段")
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        raise ShujiResponseError("薯鸡 RAG 响应的 results 不是列表")
+    records: list[ShujiRecord] = []
+    for index, raw in enumerate(raw_results):
+        label = f"薯鸡 RAG 第 {index + 1} 条结果"
+        if not isinstance(raw, Mapping):
+            raise ShujiResponseError(f"{label}不是对象")
+        keys = set(raw.keys())
+        missing = sorted(RAG_RECORD_FIELDS - keys)
+        if missing:
+            raise ShujiResponseError(f"{label}缺少字段：{', '.join(missing)}")
+        raw_id = raw.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            raise ShujiResponseError(f"{label}的 id 不是整数")
+        for field in RAG_STRING_FIELDS:
+            if not isinstance(raw.get(field), str):
+                raise ShujiResponseError(f"{label}的 {field} 不是字符串")
+        if not isinstance(raw.get("is_chinese"), bool):
+            raise ShujiResponseError(f"{label}的 is_chinese 不是布尔值")
+        if not (raw.get("title", "").strip() or raw.get("summary", "").strip()):
+            raise ShujiResponseError(f"{label}缺少 title/summary 内容")
+        # 实网有仅提供入库时间的结果；不能把入库时间当作发布时间。
+        if not raw["published_at"].strip() and parse_utc(raw["first_seen_at"]) is not None:
+            continue
+        record = normalize_record(raw)
+        if record is None:
+            if _rag_dropped_by_filter(raw):
+                continue
+            raise ShujiResponseError(f"{label}无法解析为已知新闻结构")
+        records.append(record)
+    return records
+
+
+def search_rag(
+    query: str,
+    *,
+    api_key: str,
+    keyword: str = "",
+    source: str = "",
+    hours: int | None = None,
+    limit: int = MAX_ITEMS_DEFAULT,
+    timeout: Any = None,
+) -> list[ShujiRecord]:
+    """按需调用 RAG 检索；空 results 返回 []，结构未知抛 ShujiResponseError。"""
+    key = str(api_key or "").strip()
+    if not key:
+        raise ShujiNotConfigured("未配置 SHUJI_API_KEY 或 RADAR_API_KEY")
+    payload = _rag_payload(query, keyword=keyword, source=source, hours=hours, limit=limit)
+    try:
+        body = _post_rag(key, payload, timeout=timeout)
+    except httpx.HTTPError as exc:
+        raise ShujiUnavailable(f"连接薯鸡 RAG 失败：{type(exc).__name__}") from None
+    return _parse_rag_results(body)
+
+
+def fetch_rag_items(
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    settings: Mapping[str, Any],
+) -> list[ShujiRecord]:
+    """按 symbol 与时间窗按需检索 RAG；与 SSE 缓冲完全独立，不自动回退。"""
     api_key = _api_key(settings)
     if not api_key:
-        return {"ok": False, "message": "未配置 SHUJI_API_KEY", "count": 0}
+        raise ShujiNotConfigured("未配置 SHUJI_API_KEY 或 RADAR_API_KEY")
+    query = _canonical_symbol(symbol)
+    if not query:
+        raise ShujiResponseError("薯鸡 RAG 缺少查询标的")
+    hours = max(1, int((end - start).total_seconds() // 3600))
+    limit = _clamp_int(settings.get("shuji_max_items"), MAX_ITEMS_DEFAULT, RAG_LIMIT_MIN, RAG_LIMIT_MAX)
+    records = search_rag(
+        query,
+        api_key=api_key,
+        keyword=str(settings.get("shuji_rag_keyword") or "").strip(),
+        source=str(settings.get("shuji_rag_source") or "").strip(),
+        hours=hours,
+        limit=limit,
+    )
+    latest = end + timedelta(minutes=5)
+    in_window = [record for record in records if start <= record.published <= latest]
+    in_window.sort(key=lambda record: record.published, reverse=True)
+    return in_window[:limit]
+
+
+def test_connection(
+    settings: Mapping[str, Any], *, timeout: float = 3.0, symbol: str = "AAPL"
+) -> dict[str, Any]:
+    """证明「凭证有效且能建流/检索」，与今天有没有新闻无关；不改缓冲与冷却。"""
+    api_key = _api_key(settings)
+    if not api_key:
+        return {"ok": False, "message": "未配置 SHUJI_API_KEY 或 RADAR_API_KEY", "count": 0}
+    if is_rag_mode(settings):
+        query = _canonical_symbol(symbol) or "AAPL"
+        try:
+            search_rag(query, api_key=api_key, limit=1, timeout=timeout)
+        except ShujiAuthError as exc:
+            return {"ok": False, "message": str(exc), "count": 0}
+        except (ShujiUnavailable, ShujiResponseError) as exc:
+            return {"ok": False, "message": str(exc), "count": 0}
+        except httpx.HTTPError as exc:
+            return {"ok": False, "message": f"连接失败：{type(exc).__name__}", "count": 0}
+        return {"ok": True, "message": "凭证有效，RAG 按需检索可用", "count": 0}
     try:
         with _open_stream(api_key, None, read_timeout=timeout) as response:
             status = int(getattr(response, "status_code", 0) or 0)
             if status in {401, 403}:
-                return {"ok": False, "message": "API Key 无效或已失效", "count": 0}
+                return {"ok": False, "message": "API Key 无效或已失效，请检查密钥", "count": 0}
             if status != 200:
                 return {"ok": False, "message": f"HTTP {status}", "count": 0}
             content_type = str(response.headers.get("content-type") or "").lower()
@@ -955,3 +1194,108 @@ def test_connection(settings: Mapping[str, Any], *, timeout: float = 3.0) -> dic
         return {"ok": False, "message": f"连接失败：{type(exc).__name__}", "count": 0}
     except ShujiUnavailable as exc:
         return {"ok": False, "message": str(exc), "count": 0}
+
+
+# ---------------------------------------------------------------------------
+# 持续实时订阅（长连接 + 断线重连 + Last-Event-ID 续传）。不落盘、不写缓冲。
+# ---------------------------------------------------------------------------
+
+
+def subscribe(
+    api_key: str,
+    on_record: Callable[[ShujiRecord], Any],
+    *,
+    last_event_id: int | None = None,
+    read_timeout: float = SUBSCRIBE_READ_TIMEOUT,
+    max_events: int | None = None,
+    max_reconnects: int | None = None,
+    backoff: float = SUBSCRIBE_BACKOFF,
+    sleep: Callable[[float], None] | None = None,
+    on_notice: Callable[[str], None] | None = None,
+) -> int | None:
+    """独立实时订阅器：心跳忽略、成功处理才保存 id、断线用 Last-Event-ID 续传。
+
+    - 首次（无 ``last_event_id``）按官方行为只收到最新一条。
+    - ``on_record`` 抛错时不推进游标，重连后用旧 id 重放该条记录。
+    - 401/403 或 ``expired`` 帧立即停止并提示检查密钥；不自动重置游标。
+    - 不读写 ``_STATE``/本地缓冲，不写磁盘；返回值是最后成功处理的编号。
+    """
+    key = str(api_key or "").strip()
+    if not key:
+        raise ShujiNotConfigured("未配置 SHUJI_API_KEY 或 RADAR_API_KEY")
+    cursor = last_event_id
+    processed = 0
+    reconnects = 0
+    last_error: BaseException | None = None
+    sleeper = sleep or time.sleep
+    notice = on_notice or (lambda _message: None)
+
+    while True:
+        retry_reason = "closed"
+        handler_failed = False
+        try:
+            with _open_stream(key, cursor, read_timeout=read_timeout) as response:
+                _check_response(response)
+                try:
+                    for frame in parse_sse(response.iter_lines()):
+                        if str(frame.event).strip().lower() == "expired":
+                            raise ShujiAuthError("薯鸡 API Key 已过期，请检查密钥")
+                        if frame.event not in NEWS_EVENTS:
+                            continue
+                        rid = _frame_id(frame)
+                        try:
+                            raw = json.loads(frame.data)
+                        except (TypeError, ValueError):
+                            raise ShujiResponseError("薯鸡推送帧不是有效 JSON") from None
+                        record = normalize_record(raw, frame_id=rid)
+                        if record is None:
+                            if rid is not None and (cursor is None or rid > cursor):
+                                cursor = rid
+                            continue
+                        try:
+                            on_record(record)
+                        except Exception as exc:
+                            last_error = exc
+                            handler_failed = True
+                            retry_reason = "handler"
+                            break
+                        event_id = rid if rid is not None else record.id
+                        if cursor is None or event_id > cursor:
+                            cursor = event_id
+                        processed += 1
+                        if max_events is not None and processed >= max_events:
+                            return cursor
+                except httpx.ReadTimeout:
+                    retry_reason = "idle"
+                except httpx.HTTPError as exc:
+                    last_error = exc
+                    retry_reason = "network"
+        except ShujiAuthError:
+            raise
+        except ShujiProtocolError:
+            raise
+        except ShujiResponseError:
+            raise
+        except ShujiUnavailable as exc:
+            last_error = exc
+            retry_reason = "unavailable"
+        except httpx.HTTPError as exc:
+            last_error = exc
+            retry_reason = "network"
+
+        if max_reconnects is not None and reconnects >= max_reconnects:
+            if handler_failed and isinstance(last_error, Exception):
+                raise last_error
+            return cursor
+        reconnects += 1
+        delay = backoff
+        if isinstance(last_error, ShujiUnavailable) and last_error.retry_after:
+            delay = max(0.0, float(last_error.retry_after))
+        if handler_failed:
+            notice(f"单条记录处理失败，未保存编号，将从 {cursor if cursor is not None else '最新'} 重放")
+        elif isinstance(last_error, Exception):
+            notice(f"薯鸡实时连接中断（{type(last_error).__name__}），将从 {cursor if cursor is not None else '最新'} 续传")
+        else:
+            notice(f"薯鸡实时连接结束，将从 {cursor if cursor is not None else '最新'} 续传")
+        if delay > 0:
+            sleeper(delay)

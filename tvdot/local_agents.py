@@ -18,6 +18,16 @@ _CLI_PATH_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm
 _CODEX_ACP_BIN = "lib/node_modules/@agentclientprotocol/codex-acp/node_modules/.bin/codex"
 _TEST_PROMPT = "Reply with ONLY the word: OK. Do not run commands or read files."
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_LOGIN_ERROR_RE = re.compile(
+    r"(?i)(?:"
+    r"login|log\s*in|sign\s*in|not\s+logged\s+in|logged\s+out|unauthori[sz]ed|unauthenticated|"
+    r"not\s+authenticated|authentication[\s_-]*(?:failed|required|error)|"
+    r"auth(?:entication)?\s+(?:failed|required)|auth\s+required|"
+    r"invalid[\s_-]+(?:api[\s_-]*key|token|credentials?)|incorrect\s+api\s+key|"
+    r"api\s+key\s+(?:is\s+)?(?:invalid|incorrect|missing|required)|token\s+(?:expired|invalid)|"
+    r"\b401\b|未登录|请(?:先)?登录|需要登录|登录(?:已)?(?:失效|过期)|认证失败"
+    r")"
+)
 _MODEL_CACHE_TTL_SEC = 300.0
 _MODEL_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
@@ -40,6 +50,12 @@ _CODEX_EDITOR_CANDIDATES = (
     "~/Library/Application Support/Zed/external_agents/registry/npx/codex-acp/node_modules/.bin/codex",
     "~/.codex/plugins/.plugin-appserver/codex",
 )
+
+
+def is_login_error(error: object) -> bool:
+    """Return True when CLI/API error text indicates missing or expired login."""
+
+    return bool(_LOGIN_ERROR_RE.search(str(error or "")))
 
 
 def antigravity_model_has_embedded_effort(model: str) -> bool:
@@ -520,5 +536,11 @@ async def test_local_agent(
         if not reply:
             raise RuntimeError("本机 CLI 返回空响应。")
     except Exception as exc:
-        return {**result, "ok": False, "error": str(exc)}
+        detail = str(exc) or type(exc).__name__
+        return {
+            **result,
+            "ok": False,
+            "error": detail,
+            "failure_kind": "not_logged_in" if is_login_error(detail) else "failed",
+        }
     return {**result, "ok": True, "model": model, "reply": reply, "latency_ms": round((time.monotonic() - start) * 1000)}

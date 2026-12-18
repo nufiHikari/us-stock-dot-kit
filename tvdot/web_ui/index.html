@@ -438,7 +438,42 @@
               <button id="chat-today-btn" type="button" class="tb-btn" title="回到当前美股交易日窗口">今日</button>
               <button id="clear-chat-btn" type="button" class="tb-btn" title="清空当前选中的交易日窗口">清空本日</button>
             </div>
+            <div class="copilot-provider-row">
+              <label class="copilot-provider-label" for="chat-provider">本次模型</label>
+              <select id="chat-provider" class="copilot-provider-select" title="仅对本次对话请求覆盖模型，不修改全局模型配置">
+                <option value="">跟随全局</option>
+                <option value="antigravity">Antigravity (本机)</option>
+                <option value="codex">Codex (本机)</option>
+                <option value="claude-code">Claude Code (原生工具)</option>
+              </select>
+              <span id="chat-harness-model-wrap" class="copilot-harness-model hidden">
+                <label class="copilot-provider-label" for="chat-harness-model">Gemini</label>
+                <select id="chat-harness-model" class="copilot-provider-select" title="Claude Code 仅作为 harness，真实推理由本机 Antigravity (agy) 登录的 Gemini 模型提供">
+                  <option value="gemini-4-neon-high">gemini-4-neon-high</option>
+                </select>
+              </span>
+              <span id="chat-provider-status" class="copilot-provider-status" role="status">等待模型状态...</span>
+            </div>
             <div id="chat-session-meta" class="copilot-meta">正在加载美股交易日窗口...</div>
+            <details id="research-workspace" hidden>
+              <summary>研究工作区 · <span id="runtime-status">未检查</span></summary>
+              <div class="research-controls">
+                <button id="check-runtime" class="tb-btn" type="button">本机兼容性测试</button>
+                <button id="export-research" class="tb-btn" type="button">导出本日研究记录</button>
+              </div>
+              <p id="runtime-detail" role="status"></p>
+              <label>研究模板
+                <select id="research-mode">
+                  <option value="">自由提问</option>
+                  <option value="technical">多周期技术分析</option>
+                  <option value="news">新闻与事件核查</option>
+                  <option value="risk">风险复盘</option>
+                </select>
+              </label>
+              <textarea id="research-memory" rows="2" maxlength="1500" aria-label="跨日研究偏好" placeholder="可选：投资周期、风险偏好、复盘纪律"></textarea>
+              <div>偏好仅保存在此浏览器，跨日随问题发给 Gemini。清空并保存即可删除。</div>
+              <button id="save-research" class="tb-btn" type="button">保存偏好</button>
+            </details>
           </div>
 
           <div id="chat-messages" class="chat-messages">
@@ -637,7 +672,6 @@
           <h4 class="sub-heading">新闻源</h4>
           <div class="news-config-checks">
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="yahoo" /> Yahoo Finance（免费）</label>
-            <label class="cfg-checkbox"><input type="checkbox" data-news-src="alpaca" /> Alpaca News（复用行情 Key）</label>
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="finnhub" /> Finnhub（需 Key）</label>
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="google" /> Google News RSS（免费）</label>
             <label class="cfg-checkbox"><input type="checkbox" data-news-src="sec" /> SEC EDGAR 公告（免费）</label>
@@ -653,11 +687,22 @@
               <input id="news-sec-ua" type="text" placeholder="us-stock-dot-kit/0.1 your@email.com" />
             </label>
             <label>
-              <span>薯鸡 Bot API Key</span>
+              <span>RADAR_API_KEY（优先，留空不修改）</span>
+              <input id="news-radar-key" type="password" placeholder="留空表示不修改" autocomplete="off" />
+            </label>
+            <label>
+              <span>兼容旧 SHUJI_API_KEY</span>
               <input id="news-shuji-key" type="password" placeholder="留空表示不修改" autocomplete="off" />
             </label>
             <label>
-              <span>薯鸡单源最多条数 (1-50)</span>
+              <span>薯鸡模式</span>
+              <select id="news-shuji-mode">
+                <option value="sse">SSE 本地缓冲（默认，兼容旧行为）</option>
+                <option value="rag">RAG 按需检索（POST 查询，需开启 AI）</option>
+              </select>
+            </label>
+            <label>
+              <span>薯鸡单源最多条数 (1-50；RAG 上限 15)</span>
               <input id="news-shuji-max-items" type="number" min="1" max="50" step="1" />
             </label>
             <label>
@@ -674,13 +719,14 @@
             </label>
           </div>
           <div class="ds-note">
-            薯鸡是面向中文的全市场快讯流（SSE），只保存标题、摘要、链接与时间，不抓正文；
+            薯鸡有两种显式模式：默认 <strong>SSE</strong> 用进程内本地缓冲（只保存标题、摘要、链接与时间，不抓正文）；
+            <strong>RAG</strong> 按股票代码 POST 官方检索接口（需开启 AI 的 Key），不读写本地缓冲/单源/merged 缓存，
+            失败时不会自动回退到 SSE。RAG 条目不读写 news_llm 磁盘缓存，也不做后台自动摘要（手动按钮仍可按请求生成）。
             「快讯八合一」等条目本身没有原文链接，会以无链接文本展示。内容以中文为主，
             <strong>规则词典不评分中文条目</strong>：要让中文新闻计入情绪指数，需把情绪引擎切到 LLM 并生成标签。
           </div>
           <div class="news-test-row">
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="yahoo">测试 Yahoo</button>
-            <button type="button" class="btn btn-ghost btn-sm" data-news-test="alpaca">测试 Alpaca</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="finnhub">测试 Finnhub</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="google">测试 Google</button>
             <button type="button" class="btn btn-ghost btn-sm" data-news-test="sec">测试 SEC</button>

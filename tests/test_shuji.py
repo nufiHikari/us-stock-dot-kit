@@ -576,3 +576,338 @@ class ArchitectureTests(unittest.TestCase):
         self.assertEqual(index["news"]["count"], 3)
         self.assertEqual(index["news"]["value"], 80)
 
+
+class _FakeRagResponse:
+    def __init__(self, *, status_code=200, body=None, content_type="application/json", headers=None):
+        self.status_code = status_code
+        self._body = body
+        self.headers = {"content-type": content_type, **(headers or {})}
+        self.text = (
+            ""
+            if body is None or isinstance(body, BaseException)
+            else json.dumps(body, ensure_ascii=False)
+        )
+
+    def json(self):
+        if isinstance(self._body, BaseException):
+            raise self._body
+        return self._body
+
+
+class _FakeRagClient:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def post(self, url, headers=None, json=None):
+        self.calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+        if isinstance(self.response, BaseException):
+            raise self.response
+        return self.response
+
+
+def _rag_raw(record_id=357, **overrides):
+    stamp = "2026-12-13 09:55:09 UTC"
+    raw = {
+        "id": record_id,
+        "source_name": "财联社(CLS) 7x24电报API",
+        "grp": "cn_hk",
+        "title": "英伟达发布新一代芯片",
+        "summary": "财联社电，英伟达发布新一代芯片，股价盘后上涨。",
+        "url": "https://www.cls.cn/detail/1",
+        "published_at": stamp,
+        "first_seen_at": stamp,
+        "matched_keywords": "英伟达",
+        "is_chinese": True,
+    }
+    raw.update(overrides)
+    return raw
+
+
+class RagSearchTests(ShujiTestCase):
+    def test_search_rag_request_shape_and_parse(self):
+        response = _FakeRagResponse(body={"results": [_rag_raw()]})
+        client = _FakeRagClient(response)
+        captured = {}
+
+        def factory(*args, **kwargs):
+            captured.update(kwargs)
+            return client
+
+        with patch.object(shuji.httpx, "Client", side_effect=factory):
+            records = shuji.search_rag(
+                "NVDA",
+                api_key="secret-radar-key",
+                keyword="芯片",
+                source="cn_hk",
+                hours=72,
+                limit=99,
+            )
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record.id, 357)
+        self.assertEqual(record.title, "英伟达发布新一代芯片")
+        self.assertEqual(record.source, "财联社 7x24电报")
+        self.assertEqual(record.url, "https://www.cls.cn/detail/1")
+        self.assertEqual(record.published, datetime(2026, 12, 13, 9, 55, 9, tzinfo=timezone.utc))
+        self.assertEqual(len(client.calls), 1)
+        call = client.calls[0]
+        self.assertEqual(call["url"], shuji.BASE_URL + shuji.RAG_PATH)
+        self.assertEqual(call["headers"]["Authorization"], "Bearer secret-radar-key")
+        self.assertEqual(call["headers"]["Content-Type"], "application/json")
+        self.assertEqual(call["json"]["query"], "NVDA")
+        self.assertEqual(call["json"]["limit"], 15)
+        self.assertEqual(call["json"]["hours"], 72)
+        self.assertEqual(call["json"]["keyword"], "芯片")
+        self.assertEqual(call["json"]["source"], "cn_hk")
+        self.assertFalse(captured.get("follow_redirects"))
+
+    def test_empty_results_is_success_not_error(self):
+        with patch.object(shuji, "_post_rag", return_value={"results": []}):
+            self.assertEqual(shuji.search_rag("NVDA", api_key="k"), [])
+
+    def test_unknown_structures_raise_response_error(self):
+        cases = {
+            "not_object": [],
+            "missing_results": {},
+            "results_not_list": {"results": {}},
+            "item_not_object": {"results": ["x"]},
+            "unknown_item": {"results": [{"foo": "bar"}]},
+            "missing_id": {"results": [{k: v for k, v in _rag_raw().items() if k != "id"}]},
+            "bad_id": {"results": [_rag_raw(id="not-an-int")]},
+            "missing_time": {"results": [{k: v for k, v in _rag_raw().items() if k not in {"published_at", "first_seen_at"}}]},
+            "missing_field": {"results": [{k: v for k, v in _rag_raw().items() if k != "source_name"}]},
+            "bad_type": {"results": [_rag_raw(is_chinese="true")]},
+            "missing_text": {"results": [_rag_raw(title="", summary="")]},
+            "bad_time": {"results": [_rag_raw(published_at="yesterday")]},
+        }
+        for name, body in cases.items():
+            with self.subTest(name=name), patch.object(shuji, "_post_rag", return_value=body):
+                with self.assertRaises(shuji.ShujiResponseError):
+                    shuji.search_rag("NVDA", api_key="k")
+
+    def test_known_filters_are_skipped_not_treated_as_unknown(self):
+        rows = [_rag_raw(published_at=""), dict(_rag_raw(id=358), score=0.9)]
+        self.assertEqual([r.id for r in shuji._parse_rag_results({"results": rows})], [358])
+        body = {"results": [_rag_raw(id=41, grp="crypto_pred")]}
+        with patch.object(shuji, "_post_rag", return_value=body):
+            self.assertEqual(shuji.search_rag("NVDA", api_key="k"), [])
+        with patch.object(shuji, "_post_rag", return_value={"results": [_rag_raw(), _rag_raw(id=9999, grp="crypto_pred")]}):
+            records = shuji.search_rag("NVDA", api_key="k")
+        self.assertEqual([record.id for record in records], [357])
+
+    def test_http_status_and_content_type_mapping(self):
+        cases = [
+            (401, {}, None, "json", shuji.ShujiAuthError),
+            (403, {}, None, "json", shuji.ShujiAuthError),
+            (429, {"retry-after": "12"}, None, "json", shuji.ShujiUnavailable),
+            (400, {}, None, "json", shuji.ShujiProtocolError),
+            (502, {}, None, "json", shuji.ShujiUnavailable),
+            (302, {}, None, "json", shuji.ShujiUnavailable),
+            (200, {}, None, "text/html", shuji.ShujiUnavailable),
+            (200, {}, ValueError("bad json"), "application/json", shuji.ShujiResponseError),
+        ]
+        for status, headers, body, content_type, expected in cases:
+            response = _FakeRagResponse(status_code=status, body=body, content_type=content_type, headers=headers)
+            client = _FakeRagClient(response)
+            with self.subTest(status=status, content_type=content_type), patch.object(
+                shuji.httpx, "Client", return_value=client
+            ):
+                with self.assertRaises(expected) as ctx:
+                    shuji.search_rag("NVDA", api_key="secret-radar-key")
+                self.assertNotIn("secret-radar-key", str(ctx.exception))
+        response = _FakeRagResponse(status_code=429, body=None, content_type="application/json", headers={"retry-after": "12"})
+        with patch.object(shuji.httpx, "Client", return_value=_FakeRagClient(response)):
+            with self.assertRaises(shuji.ShujiUnavailable) as ctx:
+                shuji.search_rag("NVDA", api_key="k")
+        self.assertEqual(ctx.exception.retry_after, 12.0)
+
+    def test_auth_status_asks_to_check_key(self):
+        response = _FakeRagResponse(status_code=401, body={"detail": "expired"}, content_type="application/json")
+        with patch.object(shuji.httpx, "Client", return_value=_FakeRagClient(response)):
+            with self.assertRaises(shuji.ShujiAuthError) as ctx:
+                shuji.search_rag("NVDA", api_key="k")
+        self.assertIn("检查密钥", str(ctx.exception))
+
+    def test_network_error_is_wrapped_without_key(self):
+        error = httpx.ConnectTimeout("timed out")
+        client = _FakeRagClient(error)
+        with patch.object(shuji.httpx, "Client", return_value=client):
+            with self.assertRaises(shuji.ShujiUnavailable) as ctx:
+                shuji.search_rag("NVDA", api_key="secret-radar-key")
+        self.assertIn("ConnectTimeout", str(ctx.exception))
+        self.assertNotIn("secret-radar-key", str(ctx.exception))
+
+    def test_empty_query_and_missing_key_do_not_hit_network(self):
+        with patch.object(shuji, "_post_rag") as post:
+            with self.assertRaises(ValueError):
+                shuji.search_rag("  ", api_key="k")
+            with self.assertRaises(shuji.ShujiNotConfigured):
+                shuji.search_rag("NVDA", api_key="")
+        post.assert_not_called()
+
+    def test_fetch_rag_items_uses_hours_and_clamps_limit(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        records = [
+            self.record(1, "英伟达最近", hours_ago=1),
+            self.record(2, "英伟达更近", hours_ago=0),
+            self.record(3, "英伟达超窗", hours_ago=24 * 10),
+        ]
+        settings = {"radar_api_key": "radar-key", "shuji_api_key": "old-key", "shuji_max_items": 99}
+        with patch.object(shuji, "search_rag", return_value=records) as search:
+            items = shuji.fetch_rag_items("NVDA", now - timedelta(days=3), now, settings)
+        self.assertEqual([record.id for record in items], [2, 1])
+        search.assert_called_once()
+        args, kwargs = search.call_args
+        self.assertEqual(args[0], "NVDA")
+        self.assertEqual(kwargs["api_key"], "radar-key")
+        self.assertEqual(kwargs["hours"], 72)
+        self.assertEqual(kwargs["limit"], 15)
+
+    def test_key_precedence_and_mode_resolution(self):
+        self.assertEqual(
+            shuji.resolve_api_key({"radar_api_key": "radar", "shuji_api_key": "shuji"}), "radar"
+        )
+        self.assertEqual(shuji.resolve_api_key({"shuji_api_key": "shuji"}), "shuji")
+        self.assertFalse(shuji.is_rag_mode({}))
+        self.assertTrue(shuji.is_rag_mode({"shuji_mode": "RAG"}))
+
+    def test_connection_uses_rag_endpoint_in_rag_mode(self):
+        settings = {"shuji_api_key": "k", "shuji_mode": "rag"}
+        with patch.object(shuji, "search_rag", return_value=[]) as search:
+            result = shuji.test_connection(settings)
+        self.assertTrue(result["ok"])
+        self.assertIn("RAG", result["message"])
+        self.assertEqual(search.call_args.kwargs["limit"], 1)
+        with patch.object(
+            shuji, "search_rag", side_effect=shuji.ShujiAuthError("薯鸡 API Key 无效或已失效，请检查密钥")
+        ):
+            result = shuji.test_connection(settings)
+        self.assertFalse(result["ok"])
+        self.assertIn("检查密钥", result["message"])
+        with patch.object(shuji, "search_rag", side_effect=shuji.ShujiResponseError("results 结构未知")):
+            result = shuji.test_connection(settings)
+        self.assertFalse(result["ok"])
+        self.assertIn("结构未知", result["message"])
+
+
+class SubscribeTests(ShujiTestCase):
+    def test_first_connect_reconnects_with_last_event_id_and_ignores_heartbeat(self):
+        lines = ["retry: 3000", "", ": heartbeat", "", *_sse(_event(11)), ": heartbeat", ""]
+        calls = self.stream(
+            _FakeResponse(lines, quiet=True),
+            _FakeResponse(_sse(_event(12)), quiet=True),
+        )
+        seen = []
+        last = shuji.subscribe(
+            "k",
+            lambda record: seen.append(record.id),
+            max_events=2,
+            sleep=lambda _seconds: None,
+        )
+        self.assertEqual(last, 12)
+        self.assertEqual(seen, [11, 12])
+        self.assertEqual(calls, [None, 11])  # first has no Last-Event-ID; resumes after 11
+        with shuji._LOCK:
+            self.assertEqual(len(shuji._STATE.items), 0)
+            self.assertIsNone(shuji._STATE.cursor)
+
+    def test_empty_connection_reconnects_without_cursor(self):
+        calls = self.stream(
+            _FakeResponse([], quiet=True),
+            _FakeResponse(_sse(_event(7)), quiet=True),
+        )
+        seen = []
+        last = shuji.subscribe(
+            "k", lambda record: seen.append(record.id), max_events=1, sleep=lambda _seconds: None
+        )
+        self.assertEqual(last, 7)
+        self.assertEqual(seen, [7])
+        self.assertEqual(calls, [None, None])
+
+    def test_handler_failure_does_not_advance_cursor_and_replays(self):
+        calls = self.stream(
+            _FakeResponse(_sse(_event(11), _event(12)), quiet=True),
+            _FakeResponse(_sse(_event(12)), quiet=True),
+        )
+        attempts = []
+        failed_once = {"done": False}
+
+        def handler(record):
+            attempts.append(record.id)
+            if record.id == 12 and not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("sink unavailable")
+
+        last = shuji.subscribe(
+            "k", handler, max_events=2, sleep=lambda _seconds: None, max_reconnects=2
+        )
+        self.assertEqual(last, 12)
+        self.assertEqual(attempts, [11, 12, 12])
+        self.assertEqual(calls, [None, 11])  # 12 was not saved after handler failed
+
+    def test_handler_failure_with_no_reconnect_raises_without_saving_cursor(self):
+        calls = self.stream(_FakeResponse(_sse(_event(11)), quiet=True))
+
+        def handler(_record):
+            raise RuntimeError("boom")
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            shuji.subscribe("k", handler, sleep=lambda _seconds: None, max_reconnects=0)
+        self.assertEqual(calls, [None])
+
+    def test_expired_frame_stops_and_asks_to_check_key(self):
+        calls = self.stream(_FakeResponse(["event: expired", "data: expired", "", ""], quiet=True))
+        with self.assertRaises(shuji.ShujiAuthError) as ctx:
+            shuji.subscribe("k", lambda _record: None, sleep=lambda _seconds: None)
+        self.assertIn("检查密钥", str(ctx.exception))
+        self.assertIn("过期", str(ctx.exception))
+        self.assertEqual(calls, [None])
+
+    def test_401_stops_and_asks_to_check_key_without_reconnect(self):
+        calls = self.stream(_FakeResponse([], status_code=401, content_type="application/json"))
+        with self.assertRaises(shuji.ShujiAuthError) as ctx:
+            shuji.subscribe("k", lambda _record: None, sleep=lambda _seconds: None)
+        self.assertIn("检查密钥", str(ctx.exception))
+        self.assertEqual(calls, [None])
+
+    def test_no_key_makes_no_request(self):
+        calls = self.stream()
+        with self.assertRaises(shuji.ShujiNotConfigured):
+            shuji.subscribe("", lambda _record: None)
+        self.assertEqual(calls, [])
+
+
+class CliSubscribeTests(unittest.TestCase):
+    def test_cli_subscribe_invokes_subscriber(self):
+        from tvdot import cli
+
+        with patch.object(
+            cli, "get_news_settings", return_value={"radar_api_key": "radar-key", "shuji_api_key": ""}
+        ), patch.object(shuji, "subscribe") as subscribe:
+            code = cli.main(
+                ["shuji", "subscribe", "--last-event-id", "5", "--json", "--max-events", "1"]
+            )
+        self.assertEqual(code, 0)
+        subscribe.assert_called_once()
+        args, kwargs = subscribe.call_args
+        self.assertEqual(args[0], "radar-key")
+        self.assertEqual(kwargs["last_event_id"], 5)
+        self.assertEqual(kwargs["max_events"], 1)
+
+    def test_cli_subscribe_requires_key(self):
+        from tvdot import cli
+
+        with patch.object(cli, "get_news_settings", return_value={"radar_api_key": "", "shuji_api_key": ""}), patch.object(
+            shuji, "subscribe"
+        ) as subscribe:
+            code = cli.main(["shuji", "subscribe"])
+        self.assertEqual(code, 1)
+        subscribe.assert_not_called()
+

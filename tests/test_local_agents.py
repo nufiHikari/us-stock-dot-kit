@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import aclosing
 from datetime import datetime, timezone
 import json
@@ -5,11 +6,13 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from dotenv import dotenv_values
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import httpx
 import pandas as pd
@@ -226,6 +229,17 @@ class ParserTests(unittest.TestCase):
         for line in ("warning from codex", "[]", '{"type":"item.updated","item":{"type":"reasoning","text":"skip"}}'):
             self.assertEqual(local_agents.parse_codex_line(line), "")
 
+    def test_login_error_classification(self):
+        for message in (
+            "login required", "Not logged in. Run codex login.", "Please log in first", "401 Unauthorized",
+            "authentication failed", "invalid_api_key", "未登录", "请先登录", "登录已失效",
+        ):
+            with self.subTest(message=message):
+                self.assertTrue(local_agents.is_login_error(message))
+        for message in ("rate limit exceeded", "process exited 1", "connection reset", ""):
+            with self.subTest(message=message):
+                self.assertFalse(local_agents.is_login_error(message))
+
     def test_prompt_includes_history_question_and_restrictions(self):
         prompt = local_agents.build_agent_prompt("系统内容", [
             {"role": "user", "content": "早先的问题"},
@@ -348,6 +362,57 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reply"], "OK")
         self.assertIn("latency_ms", result)
         self.assertFalse((await local_agents.test_local_agent("codex", "", cwd="/tmp"))["ok"])
+
+    async def test_local_connection_login_failure_is_classified(self):
+        for error, kind in (("login required", "not_logged_in"), ("rate limit exceeded", "failed")):
+            with self.subTest(error=error):
+                async def failing_stream(binary, prompt, *, failure=error, **options):
+                    raise RuntimeError(failure)
+                    yield ""
+
+                with patch.object(local_agents, "stream_codex", failing_stream):
+                    result = await local_agents.test_local_agent("codex", "/fake/codex", cwd="/tmp")
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["failure_kind"], kind)
+                self.assertIn(error, result["error"])
+
+    async def test_claude_harness_disconnect_closes_native_stream_without_fallback(self):
+        closed = False
+        started = False
+
+        async def stream(prompt, **kwargs):
+            nonlocal closed, started
+            started = True
+            try:
+                yield ("step", "native step")
+                yield ("delta", "first")
+                await asyncio.sleep(30)
+            finally:
+                closed = True
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        fake.stream_claude_harness = stream
+
+        async def send(message):
+            if message["type"] == "http.response.body" and b"first" in message.get("body", b""):
+                raise OSError("client disconnected")
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {}, clear=True),
+            patch.dict(sys.modules, {"tvdot.claude_harness": fake}),
+            patch.object(web_server, "CHAT_SESSIONS_PATH", Path(directory) / "sessions.json"),
+            patch.object(web_server, "analyze_symbol") as analyze,
+        ):
+            response = await web_server.api_agent_chat(web_server.AgentChatRequest(
+                message="分析", symbol="NVDA", trading_date="2026-12-07", provider="claude-code",
+            ))
+            with self.assertRaisesRegex(OSError, "client disconnected"):
+                await response.stream_response(send)
+        self.assertTrue(started)
+        self.assertTrue(closed)
+        analyze.assert_not_called()
 
     async def test_client_disconnect_closes_stream_and_reaps_subprocess(self):
         script = "import os, time; print(os.getpid(), flush=True); time.sleep(30)"
@@ -485,7 +550,8 @@ class ChatStoreTests(unittest.TestCase):
 class WebTests(unittest.TestCase):
     def setUp(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.env_path = directory / ".env"
+        # Sandbox blocks writing any file literally named .env; ENV_PATH is patched below.
+        self.env_path = directory / "test-config.txt"
         self.data_config = (
             b"# Market config\r\nDATA_SOURCE=alpaca\r\n"
             b"ALPACA_API_KEY=example\r\nALPACA_API_SECRET=example-secret # keep\r\nALPACA_DATA_FEED=iex\r\n"
@@ -626,6 +692,475 @@ class WebTests(unittest.TestCase):
         self.assertEqual(requests[1].headers["x-api-key"], "test-key")
         self.assertEqual(self.env_path.read_bytes(), self.data_config)
 
+    def test_chat_provider_override_resolution_whitelist_and_isolation(self):
+        with patch.dict(os.environ, {
+            "LLM_PROVIDER": "openai",
+            "LLM_API_KEY": "global-secret",
+            "LLM_BASE_URL": "https://global.example/v1",
+            "LLM_MODEL": "global-model",
+            "LLM_CLI_PATH": "/global/openai",
+            "LLM_EFFORT": "high",
+            "LLM_ATTACH_CHART": "true",
+        }):
+            same, same_active, _ = web_server._chat_llm_settings("openai")
+            cross, cross_active, _ = web_server._chat_llm_settings("gemini")
+            local, local_active, _ = web_server._chat_llm_settings("codex")
+            with patch.object(web_server, "_load_claude_harness") as harness_import:
+                harness, harness_active, _ = web_server._chat_llm_settings("claude-code")
+                harness_import.assert_not_called()
+        self.assertFalse(same_active)
+        self.assertEqual(same["api_key"], "global-secret")
+        self.assertEqual(same["base_url"], "https://global.example/v1")
+        self.assertEqual(same["model"], "global-model")
+        self.assertEqual(same["cli_path"], "/global/openai")
+        self.assertEqual(same["effort"], "high")
+        self.assertTrue(same["attach_chart"])
+
+        self.assertTrue(cross_active)
+        self.assertEqual(cross["provider"], "gemini")
+        self.assertEqual(cross["api_key"], "")
+        self.assertNotEqual(cross["base_url"], "https://global.example/v1")
+        self.assertEqual(cross["model"], "gemini-2.5-flash")
+        self.assertEqual(cross["cli_path"], "")
+        self.assertFalse(cross["attach_chart"])
+
+        self.assertTrue(local_active)
+        self.assertEqual(local["provider"], "codex")
+        self.assertEqual(local["api_key"], "")
+        self.assertEqual(local["base_url"], "")
+        self.assertEqual(local["model"], "")
+        self.assertEqual(local["cli_path"], "")
+        self.assertEqual(local["resolved_cli_path"], str(self.binary))
+        self.assertNotEqual(local["effort"], "high")
+        self.assertFalse(local["attach_chart"])
+
+        self.assertTrue(harness_active)
+        self.assertEqual(harness, {
+            "provider": "claude-code",
+            "api_key": "",
+            "base_url": "",
+            "model": "",
+            "cli_path": "",
+            "resolved_cli_path": "",
+            "cli_available": False,
+            "effort": "",
+            "attach_chart": False,
+            "is_local_agent": False,
+        })
+        with self.assertRaises(HTTPException) as raised:
+            web_server._chat_llm_settings("unknown")
+        self.assertEqual(raised.exception.status_code, 400)
+
+    def test_chat_provider_override_same_provider_reuses_global_config(self):
+        calls = []
+
+        async def stream(binary, prompt, **options):
+            calls.append((binary, prompt, options))
+            yield "复用"
+
+        chart_path = str(self.binary.parent / "chart.png")
+        before = self.env_path.read_bytes()
+        with (
+            patch.dict(os.environ, {
+                "LLM_PROVIDER": "codex",
+                "LLM_MODEL": "saved-model",
+                "LLM_EFFORT": "high",
+                "LLM_ATTACH_CHART": "1",
+                "LLM_CLI_PATH": str(self.binary),
+            }),
+            patch.object(web_server, "analyze_symbol", side_effect=[{}, {"chart_path": chart_path}]),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", return_value={}),
+            patch.object(web_server, "stream_codex", stream),
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "当前怎么看？", "symbol": "NVDA", "period": "30d", "interval": "15m",
+                "provider": "codex",
+            })
+            cfg = self.client.get("/api/llm/config").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("复用", response.text)
+        binary, _, options = calls[0]
+        self.assertEqual(binary, str(self.binary))
+        self.assertEqual(options["model"], "saved-model")
+        self.assertEqual(options["effort"], "high")
+        self.assertEqual(options["image_path"], chart_path)
+        self.assertEqual(cfg["provider"], "codex")
+        self.assertEqual(cfg["model"], "saved-model")
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_provider_override_cross_provider_drops_global_config(self):
+        calls = []
+
+        async def stream(binary, prompt, **options):
+            calls.append((binary, prompt, options))
+            yield "切换"
+
+        custom_path = self.binary.parent / "custom-codex"
+        before = self.env_path.read_bytes()
+        with (
+            patch.dict(os.environ, {
+                "LLM_PROVIDER": "codex",
+                "LLM_API_KEY": "global-secret",
+                "LLM_BASE_URL": "https://global.example/v1",
+                "LLM_MODEL": "codex-saved",
+                "LLM_CLI_PATH": str(custom_path),
+                "LLM_EFFORT": "high",
+                "LLM_ATTACH_CHART": "1",
+            }),
+            patch.object(web_server, "analyze_symbol", return_value={}) as analyze,
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", return_value={"price_action": {"close": 123}}),
+            patch.object(web_server, "stream_antigravity", stream),
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "继续分析", "symbol": "NVDA", "period": "30d", "interval": "15m",
+                "provider": "antigravity",
+                "history": [{"role": "assistant", "content": "前次分析"}],
+            })
+            cfg = self.client.get("/api/llm/config").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("切换", response.text)
+        binary, prompt, options = calls[0]
+        self.assertEqual(binary, str(self.binary))
+        self.assertEqual(options, {"cwd": web_server.PROJECT_ROOT, "model": "", "effort": ""})
+        self.assertEqual(analyze.call_count, 1)
+        for expected in ("前次分析", "继续分析", "当前看板标的: NVDA (30d, 15m)", '"price_action"'):
+            self.assertIn(expected, prompt)
+        self.assertNotIn("global-secret", prompt)
+        self.assertEqual(cfg["provider"], "codex")
+        self.assertEqual(cfg["model"], "codex-saved")
+        self.assertEqual(cfg["cli_path"], str(custom_path))
+        self.assertEqual(cfg["effort"], "high")
+        self.assertTrue(cfg["attach_chart"])
+        self.assertTrue(cfg["api_key_configured"])
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_provider_override_rejects_non_whitelisted_provider(self):
+        async def unreachable(*args, **kwargs):
+            raise AssertionError("stream must not be called")
+            yield ""
+
+        with (
+            patch.object(web_server, "stream_codex", unreachable),
+            patch.object(web_server, "stream_antigravity", unreachable),
+        ):
+            for provider in ("unknown", "codex --yolo", "deepseek", "../openai"):
+                with self.subTest(provider=provider):
+                    response = self.client.post("/api/agent/chat", json={
+                        "message": "分析", "provider": provider,
+                    })
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("仅支持", response.json()["detail"])
+        self.assertEqual(self.env_path.read_bytes(), self.data_config)
+
+    def test_chat_provider_override_http_does_not_borrow_global_key(self):
+        before = self.env_path.read_bytes()
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "openai", "LLM_API_KEY": "global-secret"}),
+            patch.object(web_server, "analyze_symbol", return_value={}),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(httpx, "AsyncClient") as client,
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "分析", "symbol": "NVDA", "provider": "gemini",
+            })
+            cfg = self.client.get("/api/llm/config").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('"code": "not_configured"', response.text)
+        self.assertIn("gemini · gemini-2.5-flash", response.text)
+        self.assertIn("不会复用其他 provider 的密钥", response.text)
+        self.assertIn("本次模型选择仅对当前请求生效", response.text)
+        self.assertIn("规则报告", response.text)
+        client.assert_not_called()
+        self.assertEqual(cfg["provider"], "openai")
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_provider_override_auth_failure_keeps_market_context(self):
+        calls = []
+
+        async def stream(binary, prompt, **options):
+            calls.append((binary, prompt, options))
+            raise RuntimeError("login required")
+            yield ""
+
+        before = self.env_path.read_bytes()
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "antigravity"}),
+            patch.object(web_server, "analyze_symbol", return_value={}),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", return_value={"scenario": {"target": 120}}),
+            patch.object(web_server, "stream_codex", stream),
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "继续分析", "symbol": "NVDA", "period": "30d", "interval": "15m",
+                "provider": "codex",
+                "history": [{"role": "assistant", "content": "前次分析"}],
+            })
+            cfg = self.client.get("/api/llm/config").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: provider_error", response.text)
+        self.assertIn('"code": "not_logged_in"', response.text)
+        self.assertIn("未登录或登录已失效", response.text)
+        self.assertIn("已自动降级", response.text)
+        self.assertIn("login required", response.text)
+        self.assertIn("规则报告", response.text)
+        for expected in ("前次分析", "继续分析", "30d, 15m", '"scenario"'):
+            self.assertIn(expected, calls[0][1])
+        self.assertEqual(cfg["provider"], "antigravity")
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_claude_harness_native_mode_skips_precompute_and_persists(self):
+        prompts = []
+        models = []
+
+        async def stream(prompt, **kwargs):
+            prompts.append(prompt)
+            models.append(kwargs.get("model"))
+            yield ("step", "读取 NVDA 指标")
+            yield ("delta", "原生")
+            yield ("delta", "结论")
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        fake.stream_claude_harness = stream
+        before = self.env_path.read_bytes()
+        with (
+            patch.dict(sys.modules, {"tvdot.claude_harness": fake}),
+            patch.object(web_server, "_extract_tickers") as extract,
+            patch.object(web_server, "analyze_symbol") as analyze,
+            patch.object(web_server, "format_analysis_markdown") as rule_md,
+            patch.object(web_server, "_agent_price_context") as price_context,
+            patch.object(web_server, "_detect_screen_intent") as screen_intent,
+            patch.object(web_server, "_detect_backtest_intent") as backtest_intent,
+            patch.object(web_server, "_detect_alert_intent") as alert_intent,
+            patch.object(web_server, "_detect_news_intent") as news_intent,
+            patch.object(web_server, "_detect_opend_intent") as opend_intent,
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "继续分析", "symbol": "NVDA", "period": "30d", "interval": "15m",
+                "trading_date": "2026-12-07", "provider": "claude-code",
+                "history": [{"role": "assistant", "content": "前次分析"}],
+            })
+            session = self.client.get("/api/agent/sessions/2026-12-07").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(models, ["gemini-4-neon-high"])
+        self.assertIn("Claude Code 原生自主工具模式", response.text)
+        self.assertIn("本机 Antigravity (agy)", response.text)
+        self.assertIn("gemini-4-neon-high", response.text)
+        self.assertIn('event: step\ndata: {"text": "读取 NVDA 指标"}', response.text)
+        self.assertIn('event: delta\ndata: {"text": "原生"}', response.text)
+        self.assertIn('event: delta\ndata: {"text": "结论"}', response.text)
+        self.assertIn('event: done\ndata: {"trading_date": "2026-12-07"}', response.text)
+        for mock in (
+            extract, analyze, rule_md, price_context, screen_intent, backtest_intent,
+            alert_intent, news_intent, opend_intent,
+        ):
+            mock.assert_not_called()
+        prompt = prompts[0]
+        for expected in (
+            "当前看板标的: NVDA (30d, 15m)", "美股交易日: 2026-12-07",
+            "前次分析", "当前问题: 继续分析", "不要使用内置工具", "仅进行基于量化指标与新闻的分析研究",
+            "本机 Antigravity (agy)", "Gemini", "gemini-4-neon-high", "Claude Code 仅作为工具循环 harness",
+            "运行 agy 登录",
+        ):
+            self.assertIn(expected, prompt)
+        for forbidden in ("price_action", "规则报告", "自选股扫描", "K 线图", "global-secret"):
+            self.assertNotIn(forbidden, prompt)
+        self.assertEqual([m["role"] for m in session["messages"]], ["user", "assistant"])
+        self.assertEqual([m["content"] for m in session["messages"]], ["继续分析", "原生结论"])
+        assistant_steps = session["messages"][1]["steps"]
+        self.assertTrue(any("原生自主工具模式" in step for step in assistant_steps))
+        self.assertIn("读取 NVDA 指标", assistant_steps)
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_claude_harness_uses_only_same_day_history(self):
+        prompts = []
+
+        async def stream(prompt, **kwargs):
+            prompts.append(prompt)
+            yield ("delta", "回答")
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        fake.stream_claude_harness = stream
+        with patch.dict(sys.modules, {"tvdot.claude_harness": fake}):
+            first = self.client.post("/api/agent/chat", json={
+                "message": "第一问", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code", "period": "30d", "interval": "15m",
+            })
+            other = self.client.post("/api/agent/chat", json={
+                "message": "另一天的问题", "symbol": "NVDA", "trading_date": "2026-12-04",
+                "provider": "claude-code", "period": "30d", "interval": "15m",
+            })
+            second = self.client.post("/api/agent/chat", json={
+                "message": "第二问", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code", "period": "30d", "interval": "15m",
+            })
+        for response in (first, other, second):
+            self.assertEqual(response.status_code, 200)
+        self.assertNotIn("另一天的问题", prompts[0])
+        self.assertNotIn("第一问", prompts[1])
+        self.assertIn("第一问", prompts[2])
+        self.assertIn("助手：回答", prompts[2])
+        self.assertIn("当前问题: 第二问", prompts[2])
+        self.assertNotIn("另一天的问题", prompts[2])
+
+    def test_chat_claude_harness_unavailable_reports_safe_error_without_fallback(self):
+        async def stream(prompt, **kwargs):
+            raise AssertionError("unavailable harness must not run")
+            yield ""
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: False
+        fake.stream_claude_harness = stream
+        before = self.env_path.read_bytes()
+        with (
+            patch.object(web_server, "analyze_symbol") as analyze,
+            patch.object(web_server, "format_analysis_markdown") as rule_md,
+            patch.object(web_server, "_agent_price_context") as price_context,
+        ):
+            with patch.dict(sys.modules, {"tvdot.claude_harness": fake}):
+                unavailable = self.client.post("/api/agent/chat", json={
+                    "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
+                    "provider": "claude-code",
+                })
+            with patch.object(web_server, "_load_claude_harness", side_effect=ImportError("SECRET-IMPORT")):
+                missing = self.client.post("/api/agent/chat", json={
+                    "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-08",
+                    "provider": "claude-code",
+                })
+        for response in (unavailable, missing):
+            self.assertEqual(response.status_code, 200)
+            self.assertIn('"code": "unavailable"', response.text)
+            self.assertIn("mcp>=1.6,<2", response.text)
+            self.assertIn("agy", response.text)
+            self.assertIn("Gemini", response.text)
+            self.assertIn("不会回退到原规则或预计算流程", response.text)
+            self.assertIn("event: done", response.text)
+            self.assertNotIn("规则报告", response.text)
+            self.assertNotIn("已自动降级", response.text)
+            self.assertNotIn("SECRET-IMPORT", response.text)
+        analyze.assert_not_called()
+        rule_md.assert_not_called()
+        price_context.assert_not_called()
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_chat_claude_harness_error_does_not_leak_or_fallback(self):
+        async def stream(prompt, **kwargs):
+            yield ("step", "查看指标")
+            yield ("delta", "部分")
+            raise RuntimeError("SECRET-TOKEN-123")
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        fake.stream_claude_harness = stream
+        with (
+            patch.dict(sys.modules, {"tvdot.claude_harness": fake}),
+            patch.object(web_server, "analyze_symbol") as analyze,
+            patch.object(web_server, "format_analysis_markdown") as rule_md,
+            patch.object(web_server, "_agent_price_context") as price_context,
+        ):
+            response = self.client.post("/api/agent/chat", json={
+                "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code",
+            })
+            session = self.client.get("/api/agent/sessions/2026-12-07").json()
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('"code": "failed"', response.text)
+        self.assertIn("调用失败", response.text)
+        self.assertIn("agy", response.text)
+        self.assertIn("Gemini", response.text)
+        self.assertIn("不会回退到原规则或预计算流程", response.text)
+        self.assertIn("部分", response.text)
+        self.assertIn("event: done", response.text)
+        self.assertNotIn("SECRET-TOKEN-123", response.text)
+        self.assertNotIn("规则报告", response.text)
+        self.assertNotIn("已自动降级", response.text)
+        analyze.assert_not_called()
+        rule_md.assert_not_called()
+        price_context.assert_not_called()
+        assistant = session["messages"][1]["content"]
+        self.assertIn("部分", assistant)
+        self.assertIn("调用失败", assistant)
+        self.assertNotIn("SECRET-TOKEN-123", assistant)
+
+    def test_chat_claude_harness_model_selection_and_validation(self):
+        prompts = []
+        models = []
+
+        async def stream(prompt, **kwargs):
+            prompts.append(prompt)
+            models.append(kwargs.get("model"))
+            yield ("delta", "模型回答")
+
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        fake.stream_claude_harness = stream
+        before = self.env_path.read_bytes()
+        with patch.dict(sys.modules, {"tvdot.claude_harness": fake}):
+            custom = self.client.post("/api/agent/chat", json={
+                "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code", "harness_model": "gemini-pro-orchestrator-neon",
+            })
+            default = self.client.post("/api/agent/chat", json={
+                "message": "默认模型", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code",
+            })
+            for bad_model in (
+                "claude-opus-5-5", "gemini-", "gemini-4 neon", "gpt-4o",
+                "gemini-" + "a" * 60, "../gemini-4", "gemini-x\n--evil",
+            ):
+                with self.subTest(bad_model=bad_model):
+                    bad = self.client.post("/api/agent/chat", json={
+                        "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
+                        "provider": "claude-code", "harness_model": bad_model,
+                    })
+                    self.assertEqual(bad.status_code, 400)
+                    self.assertIn("harness_model", bad.json()["detail"])
+        self.assertEqual(custom.status_code, 200)
+        self.assertEqual(default.status_code, 200)
+        self.assertEqual(models, ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"])
+        self.assertIn("gemini-pro-orchestrator-neon", custom.text)
+        self.assertIn("gemini-pro-orchestrator-neon", prompts[0])
+        self.assertIn("gemini-4-neon-high", default.text)
+        self.assertEqual(self.env_path.read_bytes(), before)
+
+    def test_claude_harness_status_is_optional_and_graceful(self):
+        fake = types.ModuleType("tvdot.claude_harness")
+        fake.claude_harness_available = lambda: True
+        with patch.dict(sys.modules, {"tvdot.claude_harness": fake}):
+            available = self.client.get("/api/llm/config").json()
+        self.assertEqual(available["claude_harness"], {"available": True})
+        with patch.object(web_server, "_load_claude_harness", side_effect=ImportError("SECRET-IMPORT")):
+            missing = self.client.get("/api/llm/config").json()
+        self.assertEqual(missing["claude_harness"], {"available": False})
+        self.assertNotIn("SECRET-IMPORT", json.dumps(missing))
+
+    def test_agent_ui_has_compact_local_provider_switch_without_login_claim(self):
+        html = self.client.get("/").text
+        script = self.client.get("/static/app.js").text
+        for expected in (
+            'id="chat-provider"', 'id="chat-provider-status"', "跟随全局",
+            'value="antigravity"', 'value="codex"', 'value="claude-code"',
+            "Claude Code (原生工具)", "仅对本次对话请求覆盖模型",
+            'id="chat-harness-model"', 'id="chat-harness-model-wrap"',
+            'value="gemini-4-neon-high"', "Claude Code 仅作为 harness",
+            "本机 Antigravity (agy) 登录的 Gemini 模型",
+        ):
+            self.assertIn(expected, html)
+        for expected in (
+            "payload.provider = providerOverride", "payload.harness_model = harnessModel",
+            "登录未验证", "未登录或登录已失效",
+            'currentEvent === "provider_error"', 'selected === CLAUDE_HARNESS_PROVIDER',
+            "原生工具 · 本机 Gemini (agy) · 登录未验证", "不做原预计算或关键词流程",
+            "原生工具不可用 · 需 claude + agy + MCP",
+            "本机 Antigravity (agy) 登录的 Gemini", "运行 agy 登录",
+            "provider: CLAUDE_HARNESS_PROVIDER", "isSafeHarnessModel",
+            "/^gemini-[a-z0-9][a-z0-9._-]{0,47}$/",
+        ):
+            self.assertIn(expected, script)
+
     def test_chat_sse_for_both_local_agents_and_codex_chart(self):
         for provider, cli_label in (("antigravity", "Antigravity CLI (agy)"), ("codex", "Codex CLI (codex)")):
             with self.subTest(provider=provider):
@@ -690,7 +1225,29 @@ class WebTests(unittest.TestCase):
         self.assertIn("已自动降级", response.text)
         self.assertIn("规则报告", response.text)
         self.assertIn("login required", response.text)
+        self.assertIn('"code": "not_logged_in"', response.text)
+        self.assertIn("未登录或登录已失效", response.text)
         self.assertIsNone(calls[0]["image_path"])
+
+    def test_chat_cli_generic_failure_reports_failed_and_falls_back(self):
+        async def failing_stream(binary, prompt, **options):
+            raise RuntimeError("rate limit exceeded")
+            yield ""
+
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "codex"}),
+            patch.object(web_server, "analyze_symbol", return_value={}),
+            patch.object(web_server, "format_analysis_markdown", return_value="规则报告"),
+            patch.object(web_server, "_agent_price_context", return_value={}),
+            patch.object(web_server, "stream_codex", failing_stream),
+        ):
+            response = self.client.post("/api/agent/chat", json={"message": "怎么看？", "symbol": "NVDA"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('"code": "failed"', response.text)
+        self.assertIn("大模型调用失败", response.text)
+        self.assertIn("调用失败", response.text)
+        self.assertIn("rate limit exceeded", response.text)
+        self.assertIn("规则报告", response.text)
 
     def test_price_context_has_vrvp_supply_demand_and_scenario(self):
         df = pd.DataFrame({
@@ -747,6 +1304,36 @@ class WebTests(unittest.TestCase):
         self.assertEqual(openai_resp.json()["source"], "static")
         self.assertEqual(openai_resp.json()["default_model"], "gpt-4o-mini")
         self.assertEqual(openai_resp.json()["models"], [])
+
+    def test_api_llm_models_for_claude_harness_reuses_agy_gemini_only(self):
+        agy_payload = {
+            "provider": "antigravity",
+            "available": True,
+            "binary": "/fake/agy",
+            "default_model": "",
+            "models": [
+                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "description": "", "efforts": []},
+                {"id": "gemini-pro-orchestrator-neon", "label": "Gemini Pro", "description": "", "efforts": []},
+                {"id": "claude-opus-5-5-medium", "label": "Claude", "description": "", "efforts": []},
+                {"id": "gemini-bad;rm", "label": "Bad", "description": "", "efforts": []},
+                {"id": "gemini-", "label": "Empty", "description": "", "efforts": []},
+                {"id": "gpt-4o", "label": "GPT", "description": "", "efforts": []},
+            ],
+            "source": "agy models",
+            "cached": False,
+            "error": "",
+        }
+        with patch.object(web_server, "list_local_agent_models", AsyncMock(return_value=agy_payload)) as mock_list:
+            resp = self.client.get("/api/llm/models", params={"provider": "claude-code"})
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["provider"], "claude-code")
+        self.assertEqual(body["default_model"], "gemini-4-neon-high")
+        self.assertEqual(
+            [model["id"] for model in body["models"]],
+            ["gemini-4-neon-high", "gemini-pro-orchestrator-neon"],
+        )
+        mock_list.assert_awaited_once_with("antigravity", "", refresh=False)
 
     def test_agent_sessions_endpoints_and_date_validation(self):
         listed = self.client.get("/api/agent/sessions")

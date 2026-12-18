@@ -203,6 +203,84 @@ class SummarizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0]["zh_headline"], "缓存标题")
         self.assertIsNone(items[1]["zh_headline"])
 
+    async def test_rag_items_never_read_or_write_llm_cache(self):
+        rag = _item("rag1")
+        rag["retrieval"] = "rag"
+        normal = _item("n1")
+        seeded = {
+            "version": 1,
+            "entries": {
+                "m|rag1": {
+                    "zh_headline": "旧 RAG 缓存",
+                    "zh_summary": "旧",
+                    "llm_label": "利空",
+                    "created_at": "2026-12-13T00:00:00Z",
+                },
+                "m|n1": {
+                    "zh_headline": "普通缓存",
+                    "zh_summary": "普通",
+                    "llm_label": "利好",
+                    "created_at": "2026-12-13T00:00:00Z",
+                },
+            },
+        }
+        self.cache_path.write_text(json.dumps(seeded, ensure_ascii=False), encoding="utf-8")
+        before = self.cache_path.read_text(encoding="utf-8")
+
+        applied = news_llm.apply_cached_summaries(
+            [rag, normal], model_key="m", cache_path=self.cache_path
+        )
+        self.assertEqual(applied, 1)
+        self.assertIsNone(rag["llm_label"])
+        self.assertIsNone(rag["zh_headline"])
+        self.assertEqual(normal["zh_headline"], "普通缓存")
+
+        calls = []
+
+        async def complete(system_prompt, messages):
+            calls.append(1)
+            return json.dumps(
+                [{"i": 1, "zh_headline": "手动摘要", "zh_summary": "手动", "label": "利好"}],
+                ensure_ascii=False,
+            )
+
+        result = await news_llm.summarize_news(
+            [rag], complete, model_key="m", cache_path=self.cache_path
+        )
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["cached"], 0)
+        self.assertEqual(result["failed"], 0)
+        self.assertEqual(calls, [1])
+        self.assertEqual(rag["zh_headline"], "手动摘要")
+        self.assertEqual(rag["llm_label"], "利好")
+        self.assertEqual(self.cache_path.read_text(encoding="utf-8"), before)
+
+    async def test_mixed_batch_caches_only_non_rag_items(self):
+        normal = _item("normal1")
+        rag = _item("rag2")
+        rag["retrieval"] = "rag"
+        sent = []
+
+        async def complete(system_prompt, messages):
+            sent.extend(json.loads(messages[0]["content"]))
+            return json.dumps(
+                [
+                    {"i": 1, "zh_headline": "普通", "zh_summary": "普通", "label": "利好"},
+                    {"i": 2, "zh_headline": "检索", "zh_summary": "检索", "label": "中性"},
+                ],
+                ensure_ascii=False,
+            )
+
+        result = await news_llm.summarize_news(
+            [normal, rag], complete, model_key="m", cache_path=self.cache_path
+        )
+        self.assertEqual(result, {"updated": 2, "cached": 0, "failed": 0, "error": ""})
+        self.assertEqual([entry["headline"] for entry in sent], ["Headline normal1", "Headline rag2"])
+        cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        self.assertIn("m|normal1", cache["entries"])
+        self.assertNotIn("m|rag2", cache["entries"])
+        self.assertEqual(rag["llm_label"], "中性")
+
 
 class SettingsTests(unittest.TestCase):
     def test_get_news_llm_settings_clamps_and_reads(self):

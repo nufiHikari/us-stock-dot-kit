@@ -4,6 +4,9 @@
   const GMMA_FAST_KEYS = ["EMA3", "EMA5", "EMA8", "EMA10", "EMA12", "EMA15"];
   const GMMA_SLOW_KEYS = ["EMA30", "EMA35", "EMA40", "EMA45", "EMA50", "EMA60"];
   const LOCAL_AGENT_NAMES = { antigravity: "Antigravity (agy)", codex: "Codex (codex)" };
+  const CLAUDE_HARNESS_PROVIDER = "claude-code";
+  const HARNESS_DEFAULT_MODEL = "gemini-4-neon-high";
+  const HARNESS_MODEL_RE = /^gemini-[a-z0-9][a-z0-9._-]{0,47}$/;
   const HTTP_MODEL_PLACEHOLDER = "gpt-4o-mini / deepseek-chat / gemini-2.5-flash";
   const EFFORT_OPTIONS = [
     ["low", "低 (low)"],
@@ -33,6 +36,11 @@
     activeTradingDate: "",
     currentUsTradingDate: "",
     chatSessions: [],
+    chatProviderNotice: null,
+    chatHarnessModels: [],
+    chatHarnessModelsLoaded: false,
+    chatHarnessModelsLoading: false,
+    chatHarnessModelsError: "",
     streaming: false,
     unreadAlerts: 0,
     overlayRaf: null,
@@ -158,6 +166,10 @@
     chatDatePicker: document.getElementById("chat-date-picker"),
     chatTodayBtn: document.getElementById("chat-today-btn"),
     chatSessionMeta: document.getElementById("chat-session-meta"),
+    chatProvider: document.getElementById("chat-provider"),
+    chatHarnessModelWrap: document.getElementById("chat-harness-model-wrap"),
+    chatHarnessModel: document.getElementById("chat-harness-model"),
+    chatProviderStatus: document.getElementById("chat-provider-status"),
     settingsModal: document.getElementById("settings-modal"),
     modalCloseBtn: document.getElementById("modal-close-btn"),
     llmConfigForm: document.getElementById("llm-config-form"),
@@ -263,7 +275,9 @@
     newsConfigForm: document.getElementById("news-config-form"),
     newsFinnhubKey: document.getElementById("news-finnhub-key"),
     newsSecUa: document.getElementById("news-sec-ua"),
+    newsRadarKey: document.getElementById("news-radar-key"),
     newsShujiKey: document.getElementById("news-shuji-key"),
+    newsShujiMode: document.getElementById("news-shuji-mode"),
     newsShujiMaxItems: document.getElementById("news-shuji-max-items"),
     newsDefaultDays: document.getElementById("news-default-days"),
     newsDefaultLimit: document.getElementById("news-default-limit"),
@@ -1094,10 +1108,17 @@
         ? "留空表示使用默认 UA"
         : "默认 us-stock-dot-kit/0.1 (contact: unset)，建议配置邮箱";
     }
+    if (els.newsRadarKey) {
+      els.newsRadarKey.value = "";
+      els.newsRadarKey.placeholder = news.radar_api_key
+        ? `已配置 ${news.radar_api_key}`
+        : "未配置，留空表示不修改";
+    }
     if (els.newsShujiKey) {
       els.newsShujiKey.value = "";
       els.newsShujiKey.placeholder = news.shuji_api_key ? `已配置 ${news.shuji_api_key}` : "未配置，留空表示不修改";
     }
+    if (els.newsShujiMode) els.newsShujiMode.value = news.shuji_mode === "rag" ? "rag" : "sse";
     if (els.newsShujiMaxItems) els.newsShujiMaxItems.value = news.shuji_max_items ?? 12;
     if (els.newsDefaultDays) els.newsDefaultDays.value = news.default_days ?? 7;
     if (els.newsDefaultLimit) els.newsDefaultLimit.value = news.default_limit ?? 30;
@@ -1474,7 +1495,9 @@
       news_default_days: Number(els.newsDefaultDays.value) || 7,
       news_default_limit: Number(els.newsDefaultLimit.value) || 30,
       news_google_zh: els.newsGoogleZh.checked,
+      radar_api_key: els.newsRadarKey ? els.newsRadarKey.value.trim() : "",
       shuji_api_key: els.newsShujiKey ? els.newsShujiKey.value.trim() : "",
+      shuji_mode: els.newsShujiMode ? els.newsShujiMode.value : "sse",
       shuji_max_items: Number(els.newsShujiMaxItems?.value) || 12,
       social_sources: els.newsSocialOff.checked ? "off" : "reddit",
       reddit_client_id: els.newsRedditId.value.trim(),
@@ -2944,7 +2967,9 @@
     els.cfgCliStatus.classList.toggle("detected", detected);
     els.cfgCliStatus.classList.toggle("error", Boolean(agent) && !detected);
     els.cfgCliStatus.textContent = agent
-      ? detected ? `已检测到 ${name} · ${agent.path}` : `未检测到 ${name}。可手动填写 CLI 路径。`
+      ? detected
+        ? `已检测到 ${name}（仅可执行文件，登录未验证）· ${agent.path}`
+        : `未检测到 ${name}。可手动填写 CLI 路径。`
       : `${name} · 点击「测试连接」检查当前路径。`;
     populateLocalModelSelect(provider, path);
     syncEffortField(provider, localModelMeta(provider, els.cfgModel.value));
@@ -2966,6 +2991,8 @@
     els.llmBadge.textContent = cfg.ready ? cfg.display_label : "规则模式";
     els.llmBadge.className = `llm-pill ${cfg.ready ? "online" : "offline"}`;
     syncLlmForm();
+    syncChatHarnessModelVisibility();
+    renderChatProviderStatus();
     if (LOCAL_AGENT_NAMES[els.cfgProvider.value]) {
       loadLocalModels(els.cfgProvider.value);
     }
@@ -3172,6 +3199,244 @@
   }
 
   // Agent Chat
+  function shortProviderName(provider) {
+    return {
+      antigravity: "Antigravity",
+      codex: "Codex",
+      "claude-code": "Claude Code + agy Gemini",
+      openai: "OpenAI",
+      gemini: "Gemini",
+      anthropic: "Claude",
+    }[provider] || provider || "模型";
+  }
+
+  function isSafeHarnessModel(id) {
+    return typeof id === "string" && HARNESS_MODEL_RE.test(id.trim());
+  }
+
+  function selectedHarnessModel() {
+    const value = (els.chatHarnessModel?.value || "").trim();
+    return isSafeHarnessModel(value) ? value : HARNESS_DEFAULT_MODEL;
+  }
+
+  function renderChatHarnessModelOptions() {
+    const select = els.chatHarnessModel;
+    if (!select) return;
+    const current = (select.value || "").trim();
+    const entries = [];
+    const seen = new Set();
+    const add = (id, label) => {
+      const cleanId = typeof id === "string" ? id.trim() : "";
+      if (!isSafeHarnessModel(cleanId) || seen.has(cleanId)) return;
+      seen.add(cleanId);
+      entries.push([cleanId, label || cleanId]);
+    };
+    add(HARNESS_DEFAULT_MODEL, `${HARNESS_DEFAULT_MODEL} · 默认`);
+    for (const model of state.chatHarnessModels) {
+      if (!model?.id) continue;
+      const label = model.label && model.label !== model.id ? `${model.label} (${model.id})` : model.id;
+      add(model.id, label);
+    }
+    select.innerHTML = entries
+      .map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`)
+      .join("");
+    select.value = entries.some(([id]) => id === current) ? current : HARNESS_DEFAULT_MODEL;
+  }
+
+  async function loadChatHarnessModels({ refresh = false } = {}) {
+    if (state.chatHarnessModelsLoaded && !refresh) {
+      renderChatHarnessModelOptions();
+      return;
+    }
+    if (state.chatHarnessModelsLoading) return;
+    state.chatHarnessModelsLoading = true;
+    if (els.chatHarnessModel) els.chatHarnessModel.disabled = true;
+    try {
+      // Reuses the existing agy models discovery via the claude-code provider.
+      const qs = new URLSearchParams({ provider: CLAUDE_HARNESS_PROVIDER });
+      if (refresh) qs.set("refresh", "true");
+      const res = await fetch(`/api/llm/models?${qs.toString()}`);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) throw new Error(`HTTP ${res.status}`);
+      state.chatHarnessModels = (Array.isArray(data.models) ? data.models : []).filter(
+        (model) => model && isSafeHarnessModel(model.id)
+      );
+      state.chatHarnessModelsLoaded = true;
+      state.chatHarnessModelsError = data.error || "";
+    } catch (err) {
+      state.chatHarnessModels = [];
+      state.chatHarnessModelsLoaded = false;
+      state.chatHarnessModelsError = err?.message || "加载 Gemini 模型列表失败";
+    } finally {
+      state.chatHarnessModelsLoading = false;
+      if (els.chatHarnessModel) els.chatHarnessModel.disabled = state.streaming;
+      renderChatHarnessModelOptions();
+      renderChatProviderStatus();
+    }
+  }
+
+  function syncChatHarnessModelVisibility() {
+    const show = els.chatProvider?.value === CLAUDE_HARNESS_PROVIDER;
+    els.chatHarnessModelWrap?.classList.toggle("hidden", !show);
+    if (!show) return;
+    if (!state.chatHarnessModelsLoaded && !state.chatHarnessModelsLoading) {
+      loadChatHarnessModels();
+    } else {
+      renderChatHarnessModelOptions();
+    }
+  }
+
+  function isLoginErrorMessage(text) {
+    return /(?:login|log\s*in|sign\s*in|unauthori[sz]ed|unauthenticated|not\s+authenticated|authentication|auth(?:entication)?\s+(?:required|failed)|invalid[\s_-]+(?:api[\s_-]*key|token|credentials?)|incorrect\s+api\s+key|token\s+(?:expired|invalid)|\b401\b|未登录|请(?:先)?登录|需要登录|登录(?:已)?(?:失效|过期)|认证失败)/i.test(
+      String(text || "")
+    );
+  }
+
+  const CHAT_PROVIDER_ERROR_TEXT = {
+    not_logged_in: "未登录或登录已失效",
+    cli_missing: "未检测到本机 CLI",
+    not_configured: "未配置独立 API Key",
+    not_ready: "模型未就绪",
+    unavailable: "原生工具不可用",
+    incompatible: "本机兼容性测试失败",
+    failed: "调用失败",
+  };
+
+  const workspace = document.getElementById("research-workspace");
+  const memory = document.getElementById("research-memory");
+  const memoryKey = "tvdot.research.preferences";
+  const checkButton = document.getElementById("check-runtime");
+  const runtimeStatus = document.getElementById("runtime-status");
+  const runtimeDetail = document.getElementById("runtime-detail");
+  try { memory.value = localStorage.getItem(memoryKey) || ""; } catch (_) {}
+  document.getElementById("save-research").onclick = () => {
+    try {
+      if (memory.value.trim()) localStorage.setItem(memoryKey, memory.value.trim());
+      else localStorage.removeItem(memoryKey);
+      runtimeDetail.textContent = memory.value.trim() ? "已在此浏览器保存。" : "已删除偏好。";
+    } catch (_) {
+      runtimeDetail.textContent = "浏览器不允许保存偏好。";
+    }
+  };
+  document.getElementById("export-research").onclick = () => {
+    const day = state.activeTradingDate || state.currentUsTradingDate || "research";
+    const entries = state.chatHistory.map(m => `## ${m.role === "user" ? "问题" : "回答"}\n\n${m.content}`);
+    if (!entries.length) {
+      runtimeDetail.textContent = "当前交易日没有记录。";
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([`# ${day}\n\n`, entries.join("\n\n")], {type: "text/markdown"}));
+    link.download = `research-${day}.md`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  checkButton.onclick = async () => {
+    checkButton.disabled = true;
+    runtimeStatus.textContent = "正在测试本机工具调用…";
+    try {
+      const res = await fetch("/api/agent/harness/check", {method: "POST"});
+      const result = await res.json();
+      if (!res.ok) throw new Error();
+      runtimeStatus.textContent = `${result.version} · ${result.verified ? "通过" : "未通过"}`;
+      runtimeDetail.textContent = result.verified
+        ? "已验证隔离会话、只读工具列表和模拟行情调用。未测试 Gemini 登录。"
+        : "兼容性检查失败，已阻止本模式发送。请检查 CLI 版本和 MCP 依赖。";
+    } catch (_) {
+      runtimeStatus.textContent = "无法检查，请确认已安装 claude、agy 和 mcp。";
+    } finally {
+      checkButton.disabled = false;
+    }
+  };
+
+  function renderChatProviderStatus() {
+    workspace.hidden = els.chatProvider?.value !== "claude-code";
+    const el = els.chatProviderStatus;
+    if (!el) return;
+    const selected = els.chatProvider?.value || "";
+    const cfg = state.llmConfig;
+    const notice = state.chatProviderNotice;
+    let text = "等待模型状态...";
+    let tone = "";
+    let title = "";
+
+    if (notice) {
+      const name = shortProviderName(notice.provider || selected || cfg?.provider);
+      text = `${name} · ${CHAT_PROVIDER_ERROR_TEXT[notice.code] || "调用失败"}`;
+      tone = "error";
+      title = notice.message || text;
+    } else if (!cfg) {
+      // Keep the waiting placeholder until /api/llm/config resolves.
+    } else if (!selected) {
+      const provider = cfg.provider || "openai";
+      const name = shortProviderName(provider);
+      if (!cfg.ready) {
+        if (LOCAL_AGENT_NAMES[provider]) {
+          text = `全局 ${name} · 未检测到 CLI`;
+          tone = "error";
+        } else if (!cfg.api_key_configured) {
+          text = `全局 ${name} · 未配置 API Key`;
+          tone = "error";
+        } else {
+          text = `全局 ${name} · 配置未就绪`;
+        }
+        title = `${name} 当前不可用，已使用本地量化规则引擎。`;
+      } else if (LOCAL_AGENT_NAMES[provider]) {
+        const detected = cfg.detected_agents?.[provider];
+        if (detected?.available) {
+          text = `全局 ${name} · 登录未验证`;
+          tone = "unverified";
+          title = `跟随全局 ${LOCAL_AGENT_NAMES[provider]} · ${detected.path}。检测到 CLI 不等于已登录，实际调用失败时会明确提示未登录或失败。`;
+        } else {
+          text = `全局 ${name} · 未检测到 CLI`;
+          tone = "error";
+        }
+      } else {
+        text = `全局 ${name} · API Key 已配置`;
+        title = "跟随全局模型配置；仅表示已配置 API Key，实际可用性以调用结果为准。";
+      }
+    } else {
+      const name = shortProviderName(selected);
+      if (selected === CLAUDE_HARNESS_PROVIDER) {
+        const available = Boolean(cfg.claude_harness?.available);
+        const model = selectedHarnessModel();
+        const modelNote = state.chatHarnessModelsError
+          ? ` Gemini 模型列表读取失败：${state.chatHarnessModelsError}（仍使用默认 ${HARNESS_DEFAULT_MODEL}）`
+          : "";
+        if (available) {
+          text = "原生工具 · 本机 Gemini (agy) · 登录未验证";
+          tone = "unverified";
+          title =
+            `Claude Code 仅作为工具循环 harness，真实推理由本机 Antigravity (agy) 登录的 Gemini（${model}）完成。` +
+            "不做原预计算或关键词流程；检测到 claude + agy + MCP 运行环境不等于已登录，" +
+            `请在终端运行 agy 登录；仅本次请求覆盖，不修改全局配置。${modelNote}`;
+        } else {
+          text = "原生工具不可用 · 需 claude + agy + MCP";
+          tone = "error";
+          title =
+            "Claude Code harness 不可用：需安装 claude、agy 与 mcp>=1.6,<2，并在本机终端运行 agy 登录" +
+            "（真实推理由本机 Antigravity agy 的 Gemini 提供）。失败不回退 Claude 模型或规则引擎。" +
+            modelNote;
+        }
+      } else {
+        const detected = cfg.detected_agents?.[selected];
+        if (detected?.available) {
+          text = `${name} · 登录未验证`;
+          tone = "unverified";
+          title = `已检测到 ${LOCAL_AGENT_NAMES[selected]} · ${detected.path}。检测到 CLI 不等于已登录；仅本次请求覆盖，不修改全局配置。`;
+        } else {
+          text = `${name} · 未检测到 CLI`;
+          tone = "error";
+          title = "仅本次请求覆盖，不修改全局配置；请在「模型设置」检查本机 CLI 路径。";
+        }
+      }
+    }
+
+    el.textContent = text;
+    el.className = `copilot-provider-status${tone ? ` ${tone}` : ""}`;
+    el.title = title || text;
+  }
+
   function appendChatMessage(role, initialText = "", { scroll = true } = {}) {
     const empty = els.chatMessages.querySelector(".chat-empty");
     if (empty) empty.remove();
@@ -3312,25 +3577,40 @@
     const msg = text.trim();
     if (!msg || state.streaming) return;
     state.streaming = true;
+    state.chatProviderNotice = null;
+    renderChatProviderStatus();
     els.chatSendBtn.disabled = true;
+    if (els.chatProvider) els.chatProvider.disabled = true;
+    if (els.chatHarnessModel) els.chatHarnessModel.disabled = true;
     appendChatMessage("user", msg, { scroll: false });
     const ai = appendChatMessage("ai");
     const historyToSend = state.chatHistory.slice(-6);
     state.chatHistory.push({ role: "user", content: msg });
     const tradingDate = state.activeTradingDate || state.currentUsTradingDate || null;
+    const providerOverride = els.chatProvider?.value || "";
+    const harnessModel = providerOverride === CLAUDE_HARNESS_PROVIDER ? selectedHarnessModel() : "";
+    const payload = {
+      message: msg,
+      history: historyToSend,
+      symbol: state.symbol,
+      period: state.period,
+      interval: state.interval,
+      trading_date: tradingDate,
+    };
+    if (providerOverride) payload.provider = providerOverride;
+    if (providerOverride === CLAUDE_HARNESS_PROVIDER) payload.harness_model = harnessModel;
+    if (providerOverride === "claude-code") {
+      payload.research = {
+        mode: document.getElementById("research-mode").value,
+        preferences: memory.value.trim(),
+      };
+    }
 
     try {
       const res = await fetch("/api/agent/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: msg,
-          history: historyToSend,
-          symbol: state.symbol,
-          period: state.period,
-          interval: state.interval,
-          trading_date: tradingDate,
-        }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
       const reader = res.body.getReader();
@@ -3358,6 +3638,13 @@
               } else if (currentEvent === "delta" && payload.text) {
                 ai.rawText += payload.text;
                 ai.mdEl.innerHTML = renderMarkdown(ai.rawText);
+              } else if (currentEvent === "provider_error" && payload.code) {
+                state.chatProviderNotice = {
+                  provider: payload.provider || providerOverride || state.llmConfig?.provider || "",
+                  code: payload.code,
+                  message: payload.message || "",
+                };
+                renderChatProviderStatus();
               } else if (currentEvent === "done" && payload.trading_date) {
                 state.activeTradingDate = payload.trading_date;
               }
@@ -3368,9 +3655,17 @@
       if (ai.rawText) state.chatHistory.push({ role: "assistant", content: ai.rawText });
     } catch (err) {
       ai.mdEl.innerHTML = `<span class="neg">请求失败: ${escapeHtml(err.message)}</span>`;
+      state.chatProviderNotice = {
+        provider: providerOverride || state.llmConfig?.provider || "",
+        code: "failed",
+        message: err.message,
+      };
     } finally {
       state.streaming = false;
       els.chatSendBtn.disabled = false;
+      if (els.chatProvider) els.chatProvider.disabled = false;
+      if (els.chatHarnessModel) els.chatHarnessModel.disabled = state.chatHarnessModelsLoading;
+      renderChatProviderStatus();
       await loadChatSessions({ keepCurrent: true });
     }
   }
@@ -3630,6 +3925,15 @@
     const chip = e.target.closest(".prompt-chip");
     if (chip?.dataset.prompt) sendAgentQuery(chip.dataset.prompt);
   });
+  els.chatProvider?.addEventListener("change", () => {
+    state.chatProviderNotice = null;
+    syncChatHarnessModelVisibility();
+    renderChatProviderStatus();
+  });
+  els.chatHarnessModel?.addEventListener("change", () => {
+    state.chatProviderNotice = null;
+    renderChatProviderStatus();
+  });
   els.chatSessionSelect?.addEventListener("change", () => {
     switchChatSession(els.chatSessionSelect.value);
   });
@@ -3828,10 +4132,15 @@
         syncLlmForm();
       }
       const elapsed = data.latency_ms == null ? "" : ` · ${data.latency_ms} ms`;
-      setLlmFeedback(
-        data.ok ? `连接成功${elapsed} · ${data.reply}` : `连接失败${elapsed} · ${data.error}`,
-        !data.ok
-      );
+      if (data.ok) {
+        setLlmFeedback(`连接成功${elapsed} · ${data.reply}`, false);
+      } else {
+        const authFailed = data.failure_kind === "not_logged_in" || isLoginErrorMessage(data.error);
+        setLlmFeedback(
+          `${authFailed ? "未登录或登录已失效" : "连接失败"}${elapsed} · ${data.error}`,
+          true
+        );
+      }
     } catch (err) {
       setLlmFeedback(`测试失败 · ${err.message}`, true);
     } finally {
