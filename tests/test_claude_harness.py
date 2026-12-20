@@ -207,9 +207,32 @@ class CommandConfigTests(unittest.TestCase):
         self.assertLessEqual(max_turns, 10)
         self.assertNotIn(PROMPT, " ".join(args))
 
-        custom = claude_harness._build_command("/fake/claude", "gemini-pro-orchestrator-neon")
-        self.assertEqual(self._flag_value(custom, "--model"), "gemini-pro-orchestrator-neon")
-        for bad_model in ("claude-opus-5-5", "gemini-", "Gemini-4-Neon-High", "gemini-x\n--evil", "gemini-" + "a" * 60):
+        for valid_model in (
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-medium",
+        ):
+            with self.subTest(valid_model=valid_model):
+                custom = claude_harness._build_command("/fake/claude", valid_model)
+                self.assertIn("--bare", custom)
+                self.assertEqual(self._flag_value(custom, "--model"), valid_model)
+        for bad_model in (
+            "claude",
+            "opus",
+            "sonnet",
+            "default",
+            "auto",
+            "-claude-opus-5-5",
+            "gemini-",
+            "claude-opus-",
+            "Gemini-4-Neon-High",
+            "Claude-Opus-5-5-High",
+            "gemini-x\n--evil",
+            "claude-opus;rm",
+            "../claude-opus",
+            "claude-opus..5",
+            "gemini-" + "a" * 60,
+        ):
             with self.subTest(bad_model=bad_model), self.assertRaises(ValueError):
                 claude_harness._build_command("/fake/claude", bad_model)
 
@@ -412,6 +435,12 @@ class CommandConfigTests(unittest.TestCase):
             self.assertEqual(os.listdir(cwd), [])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("Private stdio MCP server", proc.stdout)
+
+    def test_gateway_factory_returns_harness_gateway_and_keeps_alias(self):
+        from tvdot import claude_gateway
+
+        self.assertIs(claude_harness._harness_gateway_factory, claude_harness._gemini_gateway_factory)
+        self.assertIs(claude_harness._gemini_gateway_factory(), claude_gateway.harness_gateway)
 
     def test_exit_error_messages_are_mapped_without_stderr_text(self):
         login = claude_harness._exit_error_message(
@@ -1221,29 +1250,54 @@ class StreamIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(allowed, env_keys)
 
     async def test_stream_uses_selected_model_and_validates_model_ids(self):
-        record_path = self.record_dir / "custom.json"
-        script = self._write_fake_cli(
-            "fake-claude-model", record_path=record_path, events=[_success_result("OK")]
-        )
-        with patch.object(claude_harness, "detect_claude_binary", return_value=str(script)):
-            async with aclosing(
-                claude_harness.stream_claude_harness(PROMPT, model="gemini-pro-orchestrator-neon")
-            ) as stream:
-                items = [item async for item in stream]
-        self.assertEqual(items, [("delta", "OK")])
-        self.assertEqual(self.gateway_calls, ["gemini-pro-orchestrator-neon"])
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-        self.assertEqual(
-            record["argv"][record["argv"].index("--model") + 1],
-            "gemini-pro-orchestrator-neon",
-        )
+        for model in ("gemini-pro-orchestrator-neon", "claude-opus-5-5-high", "claude-sonnet-5-5-medium"):
+            with self.subTest(model=model):
+                self.gateway_calls.clear()
+                record_path = self.record_dir / f"{model}.json"
+                script = self._write_fake_cli(
+                    f"fake-claude-{model}", record_path=record_path, events=[_success_result("OK")]
+                )
+                with (
+                    patch.dict(os.environ, self._secret_env(), clear=True),
+                    patch.object(claude_harness, "detect_claude_binary", return_value=str(script)),
+                ):
+                    async with aclosing(
+                        claude_harness.stream_claude_harness(PROMPT, model=model)
+                    ) as stream:
+                        items = [item async for item in stream]
+                self.assertEqual(items, [("delta", "OK")])
+                self.assertEqual(self.gateway_calls, [model])
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                self.assertIn("--bare", record["argv"])
+                self.assertEqual(record["argv"][record["argv"].index("--model") + 1], model)
+                self.assertEqual(record["anthropic_base_url"], "http://127.0.0.1:4567")
+                self.assertEqual(record["anthropic_auth_token"], "gateway-token-value")
+                env_keys = set(record["env_keys"])
+                for forbidden in (
+                    "ANTHROPIC_API_KEY",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "HTTPS_PROXY",
+                    "HTTP_PROXY",
+                    "ALL_PROXY",
+                    "NO_PROXY",
+                ):
+                    self.assertNotIn(forbidden, env_keys)
 
         self.gateway_calls.clear()
         with patch.object(claude_harness, "detect_claude_binary") as detect:
             for bad_model in (
-                "claude-opus-5-5",
+                "claude",
+                "opus",
+                "sonnet",
+                "default",
+                "auto",
+                "-claude-opus",
                 "gemini-",
+                "claude-opus-",
+                "Gemini-4-Neon-High",
                 "gemini-4 neon",
+                "claude-opus..5",
+                "claude-opus;rm",
                 "gemini-" + "a" * 60,
                 "../gemini-4",
                 "gemini-x\n--evil",
@@ -1265,7 +1319,7 @@ class StreamIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ):
             async for _ in claude_harness.stream_claude_harness(PROMPT):
                 pass
-        self.assertIn("Gemini", str(ctx.exception))
+        self.assertIn("agy 模型", str(ctx.exception))
         with (
             patch.object(claude_harness, "detect_claude_binary", return_value=str(script)),
             patch.object(claude_harness, "_mcp_available", return_value=False),

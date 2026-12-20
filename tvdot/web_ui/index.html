@@ -447,8 +447,8 @@
                 <option value="claude-code">Claude Code (原生工具)</option>
               </select>
               <span id="chat-harness-model-wrap" class="copilot-harness-model hidden">
-                <label class="copilot-provider-label" for="chat-harness-model">Gemini</label>
-                <select id="chat-harness-model" class="copilot-provider-select" title="Claude Code 仅作为 harness，真实推理由本机 Antigravity (agy) 登录的 Gemini 模型提供">
+                <label class="copilot-provider-label" for="chat-harness-model">agy 模型</label>
+                <select id="chat-harness-model" class="copilot-provider-select" title="Claude Code 仅作为 harness，真实推理由本机 Antigravity (agy) 模型提供，不直连 Anthropic API 或 Claude OAuth">
                   <option value="gemini-4-neon-high">gemini-4-neon-high</option>
                 </select>
               </span>
@@ -471,7 +471,7 @@
                 </select>
               </label>
               <textarea id="research-memory" rows="2" maxlength="1500" aria-label="跨日研究偏好" placeholder="可选：投资周期、风险偏好、复盘纪律"></textarea>
-              <div>偏好仅保存在此浏览器，跨日随问题发给 Gemini。清空并保存即可删除。</div>
+              <div>偏好仅保存在此浏览器，跨日随问题发给本机 agy 模型。清空并保存即可删除。</div>
               <button id="save-research" class="tb-btn" type="button">保存偏好</button>
             </details>
           </div>

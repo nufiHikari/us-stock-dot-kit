@@ -456,6 +456,39 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["models"], sample)
         self.assertEqual(discover.await_count, 2)
 
+    async def test_discover_antigravity_models_timeout_terminates_subprocess(self):
+        class FakeProcess:
+            def __init__(self):
+                self.returncode = None
+                self.terminated = False
+                self.waited = False
+
+            async def communicate(self):
+                await asyncio.Future()
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -15
+
+            async def wait(self):
+                self.waited = True
+                return self.returncode
+
+        self.assertEqual(local_agents.discover_antigravity_models.__kwdefaults__["timeout"], 30.0)
+        proc = FakeProcess()
+        with patch.object(
+            local_agents.asyncio,
+            "create_subprocess_exec",
+            AsyncMock(return_value=proc),
+        ) as create_proc:
+            models, error = await local_agents.discover_antigravity_models("/fake/agy", timeout=0.05)
+
+        self.assertEqual(models, [])
+        self.assertIn("超时", error)
+        self.assertTrue(proc.terminated)
+        self.assertTrue(proc.waited)
+        create_proc.assert_awaited_once()
+
 
 class ChatStoreTests(unittest.TestCase):
     def test_us_trading_date_weekday_and_weekend_fallback(self):
@@ -961,8 +994,8 @@ class WebTests(unittest.TestCase):
         for expected in (
             "当前看板标的: NVDA (30d, 15m)", "美股交易日: 2026-12-07",
             "前次分析", "当前问题: 继续分析", "不要使用内置工具", "仅进行基于量化指标与新闻的分析研究",
-            "本机 Antigravity (agy)", "Gemini", "gemini-4-neon-high", "Claude Code 仅作为工具循环 harness",
-            "运行 agy 登录",
+            "本机 Antigravity (agy) 模型", "gemini-4-neon-high", "Claude Code 仅作为工具循环 harness",
+            "不直连 Anthropic API 或 Claude OAuth", "运行 agy 登录",
         ):
             self.assertIn(expected, prompt)
         for forbidden in ("price_action", "规则报告", "自选股扫描", "K 线图", "global-secret"):
@@ -1035,7 +1068,7 @@ class WebTests(unittest.TestCase):
             self.assertIn('"code": "unavailable"', response.text)
             self.assertIn("mcp>=1.6,<2", response.text)
             self.assertIn("agy", response.text)
-            self.assertIn("Gemini", response.text)
+            self.assertIn("本机 agy 模型", response.text)
             self.assertIn("不会回退到原规则或预计算流程", response.text)
             self.assertIn("event: done", response.text)
             self.assertNotIn("规则报告", response.text)
@@ -1070,7 +1103,8 @@ class WebTests(unittest.TestCase):
         self.assertIn('"code": "failed"', response.text)
         self.assertIn("调用失败", response.text)
         self.assertIn("agy", response.text)
-        self.assertIn("Gemini", response.text)
+        self.assertIn("Antigravity (agy) 模型", response.text)
+        self.assertIn("不直连 Anthropic API/OAuth", response.text)
         self.assertIn("不会回退到原规则或预计算流程", response.text)
         self.assertIn("部分", response.text)
         self.assertIn("event: done", response.text)
@@ -1099,16 +1133,22 @@ class WebTests(unittest.TestCase):
         fake.stream_claude_harness = stream
         before = self.env_path.read_bytes()
         with patch.dict(sys.modules, {"tvdot.claude_harness": fake}):
-            custom = self.client.post("/api/agent/chat", json={
+            custom_gemini = self.client.post("/api/agent/chat", json={
                 "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
                 "provider": "claude-code", "harness_model": "gemini-pro-orchestrator-neon",
+            })
+            custom_claude = self.client.post("/api/agent/chat", json={
+                "message": "分析", "symbol": "NVDA", "trading_date": "2026-12-07",
+                "provider": "claude-code", "harness_model": "claude-opus-5-5-high",
             })
             default = self.client.post("/api/agent/chat", json={
                 "message": "默认模型", "symbol": "NVDA", "trading_date": "2026-12-07",
                 "provider": "claude-code",
             })
             for bad_model in (
-                "claude-opus-5-5", "gemini-", "gemini-4 neon", "gpt-4o",
+                "claude", "opus", "sonnet", "default", "auto",
+                "-claude-opus", "gemini-", "claude-opus-", "gemini-4 neon",
+                "Gemini-4-Neon-High", "claude-opus..5", "claude-opus;rm",
                 "gemini-" + "a" * 60, "../gemini-4", "gemini-x\n--evil",
             ):
                 with self.subTest(bad_model=bad_model):
@@ -1118,11 +1158,17 @@ class WebTests(unittest.TestCase):
                     })
                     self.assertEqual(bad.status_code, 400)
                     self.assertIn("harness_model", bad.json()["detail"])
-        self.assertEqual(custom.status_code, 200)
+        self.assertEqual(custom_gemini.status_code, 200)
+        self.assertEqual(custom_claude.status_code, 200)
         self.assertEqual(default.status_code, 200)
-        self.assertEqual(models, ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"])
-        self.assertIn("gemini-pro-orchestrator-neon", custom.text)
+        self.assertEqual(
+            models,
+            ["gemini-pro-orchestrator-neon", "claude-opus-5-5-high", "gemini-4-neon-high"],
+        )
+        self.assertIn("gemini-pro-orchestrator-neon", custom_gemini.text)
         self.assertIn("gemini-pro-orchestrator-neon", prompts[0])
+        self.assertIn("claude-opus-5-5-high", custom_claude.text)
+        self.assertIn("claude-opus-5-5-high", prompts[1])
         self.assertIn("gemini-4-neon-high", default.text)
         self.assertEqual(self.env_path.read_bytes(), before)
 
@@ -1140,26 +1186,41 @@ class WebTests(unittest.TestCase):
     def test_agent_ui_has_compact_local_provider_switch_without_login_claim(self):
         html = self.client.get("/").text
         script = self.client.get("/static/app.js").text
+        readme = (web_server.PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
         for expected in (
             'id="chat-provider"', 'id="chat-provider-status"', "跟随全局",
             'value="antigravity"', 'value="codex"', 'value="claude-code"',
             "Claude Code (原生工具)", "仅对本次对话请求覆盖模型",
             'id="chat-harness-model"', 'id="chat-harness-model-wrap"',
+            ">agy 模型</label>",
             'value="gemini-4-neon-high"', "Claude Code 仅作为 harness",
-            "本机 Antigravity (agy) 登录的 Gemini 模型",
+            "本机 Antigravity (agy) 模型提供",
+            "不直连 Anthropic API 或 Claude OAuth",
+            "跨日随问题发给本机 agy 模型",
         ):
             self.assertIn(expected, html)
         for expected in (
             "payload.provider = providerOverride", "payload.harness_model = harnessModel",
             "登录未验证", "未登录或登录已失效",
             'currentEvent === "provider_error"', 'selected === CLAUDE_HARNESS_PROVIDER',
-            "原生工具 · 本机 Gemini (agy) · 登录未验证", "不做原预计算或关键词流程",
+            '"claude-code": "Claude Code + agy"',
+            "原生工具 · 本机 agy 模型 · 登录未验证", "不做原预计算或关键词流程",
             "原生工具不可用 · 需 claude + agy + MCP",
-            "本机 Antigravity (agy) 登录的 Gemini", "运行 agy 登录",
+            "本机 Antigravity (agy) 模型", "运行 agy 登录",
             "provider: CLAUDE_HARNESS_PROVIDER", "isSafeHarnessModel",
-            "/^gemini-[a-z0-9][a-z0-9._-]{0,47}$/",
+            "const HARNESS_MODEL_MAX_LEN = 64;",
+            r"/^[a-z][a-z0-9]*(?:\.[a-z0-9]+)*-[a-z0-9]+(?:[._-][a-z0-9]+)*$/",
+            "未测试 agy 登录",
         ):
             self.assertIn(expected, script)
+        for expected in (
+            "**agy 模型**",
+            "claude-opus-5-5-*",
+            "claude-sonnet-5-5-*",
+            "tvdot.claude_gateway.harness_gateway(model)",
+            "不直连 Anthropic API",
+        ):
+            self.assertIn(expected, readme)
 
     def test_chat_sse_for_both_local_agents_and_codex_chart(self):
         for provider, cli_label in (("antigravity", "Antigravity CLI (agy)"), ("codex", "Codex CLI (codex)")):
@@ -1305,7 +1366,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(openai_resp.json()["default_model"], "gpt-4o-mini")
         self.assertEqual(openai_resp.json()["models"], [])
 
-    def test_api_llm_models_for_claude_harness_reuses_agy_gemini_only(self):
+    def test_api_llm_models_for_claude_harness_reuses_all_safe_agy_models(self):
         agy_payload = {
             "provider": "antigravity",
             "available": True,
@@ -1314,10 +1375,15 @@ class WebTests(unittest.TestCase):
             "models": [
                 {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "description": "", "efforts": []},
                 {"id": "gemini-pro-orchestrator-neon", "label": "Gemini Pro", "description": "", "efforts": []},
-                {"id": "claude-opus-5-5-medium", "label": "Claude", "description": "", "efforts": []},
+                {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)", "description": "", "efforts": []},
+                {"id": "claude-sonnet-5-5-medium", "label": "Claude Sonnet 5.5 (Medium)", "description": "", "efforts": []},
+                {"id": "claude", "label": "Bare alias", "description": "", "efforts": []},
+                {"id": "default", "label": "Bare default", "description": "", "efforts": []},
                 {"id": "gemini-bad;rm", "label": "Bad", "description": "", "efforts": []},
                 {"id": "gemini-", "label": "Empty", "description": "", "efforts": []},
-                {"id": "gpt-4o", "label": "GPT", "description": "", "efforts": []},
+                {"id": "Gemini-Upper-1", "label": "Upper", "description": "", "efforts": []},
+                {"id": "claude-opus..5", "label": "Double dot", "description": "", "efforts": []},
+                {"id": "a-" + "b" * 63, "label": "Too long", "description": "", "efforts": []},
             ],
             "source": "agy models",
             "cached": False,
@@ -1331,7 +1397,12 @@ class WebTests(unittest.TestCase):
         self.assertEqual(body["default_model"], "gemini-4-neon-high")
         self.assertEqual(
             [model["id"] for model in body["models"]],
-            ["gemini-4-neon-high", "gemini-pro-orchestrator-neon"],
+            [
+                "gemini-4-neon-high",
+                "gemini-pro-orchestrator-neon",
+                "claude-opus-5-5-high",
+                "claude-sonnet-5-5-medium",
+            ],
         )
         mock_list.assert_awaited_once_with("antigravity", "", refresh=False)
 

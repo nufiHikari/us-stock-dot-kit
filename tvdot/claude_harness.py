@@ -1,10 +1,10 @@
 """Headless Claude Code harness for read-only US stock research.
 
 Claude Code is used only as the local agent loop (tool calls and streaming);
-inference is routed through the local ``tvdot.claude_gateway`` to the Gemini
-model logged in with the local Antigravity CLI (``agy``).  Claude models and
-OAuth credentials are never used: ``--bare`` disables OAuth and the child
-environment only carries the short-lived gateway credentials.
+inference is routed through the local ``tvdot.claude_gateway`` to the model
+selected from the local Antigravity CLI (``agy``).  Direct Anthropic API and
+Claude OAuth credentials are never used: ``--bare`` disables OAuth and the
+child environment only carries the short-lived gateway credentials.
 
 The harness delegates one Copilot turn to the local ``claude`` CLI.  It
 intentionally owns no conversation state: callers fold the existing Web chat
@@ -238,7 +238,9 @@ def clean_harness_model(value: Any = None) -> str:
     if not model:
         return DEFAULT_HARNESS_MODEL
     if not is_valid_harness_model(model):
-        raise ValueError("harness_model 仅支持 gemini- 开头的安全模型 ID。")
+        raise ValueError(
+            "harness_model 格式无效，仅支持小写安全模型 ID（如 gemini-4-neon-high、claude-opus-5-5-high，最长 64 字符）。"
+        )
     return model
 
 
@@ -281,7 +283,7 @@ def _mcp_available() -> bool:
 
 
 def claude_harness_available() -> bool:
-    """Whether claude, agy (Gemini login) and the MCP runtime are installed."""
+    """Whether claude, agy (Antigravity CLI) and the MCP runtime are installed."""
 
     return bool(detect_claude_binary() and _detect_agy_binary() and _mcp_available())
 
@@ -337,7 +339,7 @@ def _gateway_env(gateway_env: Any) -> dict[str, str]:
     env["NO_COLOR"] = "1"
     if any(not env.get(key) for key in _GATEWAY_REQUIRED_ENV_KEYS):
         raise ClaudeHarnessError(
-            "Claude Code 本机推理网关缺少必要配置，无法连接本机 Antigravity (agy) Gemini。"
+            "Claude Code 本机推理网关缺少必要配置，无法连接本机 Antigravity (agy) 模型。"
         )
     return env
 
@@ -393,7 +395,7 @@ def _build_command(
     """Build the headless Claude Code invocation; prompt is sent via stdin.
 
     ``--bare`` disables Claude OAuth/login fallback and ``--model`` names the
-    selected Gemini model served by the local gateway.
+    selected Antigravity (agy) model served by the local gateway.
     """
 
     clean_model = clean_harness_model(model)
@@ -768,21 +770,21 @@ def _classify_text_prefix(text: str) -> str:
 
 def _network_error() -> ClaudeHarnessError:
     return ClaudeHarnessError(
-        "Claude Code harness 无法连接或调用 API（真实推理由本机 Antigravity (agy) 登录的 "
-        "Gemini 提供），请检查本机网络与 agy 登录状态后重试。"
+        "Claude Code harness 无法连接或调用 API（真实推理由本机 Antigravity (agy) 模型提供），"
+        "请检查本机网络与 agy 登录状态后重试。"
     )
 
 
 def _login_error() -> ClaudeHarnessError:
     return ClaudeHarnessError(
-        "本机 Antigravity (agy) 未登录或登录已失效，无法为 Claude Code harness 提供 Gemini 推理；"
+        "本机 Antigravity (agy) 未登录或登录已失效，无法为 Claude Code harness 提供本机 agy 模型推理；"
         "请在终端运行 agy 完成登录后重试。"
     )
 
 
 def _rate_limit_error() -> ClaudeHarnessError:
     return ClaudeHarnessError(
-        "本机 Antigravity (agy) 的 Gemini 推理请求过于频繁，请稍后重试。"
+        "本机 Antigravity (agy) 模型推理请求过于频繁，请稍后重试。"
     )
 
 
@@ -1165,9 +1167,12 @@ class _ClaudeStreamParser:
 def _gemini_gateway_factory() -> Any:
     """Import the local inference gateway lazily so missing pieces fail safely."""
 
-    from tvdot.claude_gateway import gemini_gateway
+    from tvdot.claude_gateway import harness_gateway
 
-    return gemini_gateway
+    return harness_gateway
+
+
+_harness_gateway_factory = _gemini_gateway_factory
 
 
 async def stream_claude_harness(
@@ -1178,8 +1183,8 @@ async def stream_claude_harness(
     ``prompt`` is the complete prompt prepared from the Web chat's existing
     history (this harness does not persist or resume its own sessions).  The
     prompt is written to stdin so it never appears in process arguments.
-    Inference always goes through ``gemini_gateway(model)`` to the local
-    Antigravity (agy) Gemini model; there is no fallback to Claude or OAuth.
+    Inference always goes through ``harness_gateway(model)`` to the local
+    Antigravity (agy) model; there is no fallback to Anthropic API or Claude OAuth.
     """
 
     if not isinstance(prompt, str) or not prompt.strip():
@@ -1192,7 +1197,7 @@ async def stream_claude_harness(
         )
     if not _detect_agy_binary():
         raise ClaudeHarnessError(
-            "未检测到本机 Antigravity (agy) CLI，无法登录/调用 Gemini 推理；"
+            "未检测到本机 Antigravity (agy) CLI，无法提供本机 agy 模型推理；"
             "请先安装并在终端登录 agy 后重试。"
         )
     if not _mcp_available():
@@ -1203,7 +1208,7 @@ async def stream_claude_harness(
         gateway_factory = _gemini_gateway_factory()
     except Exception:
         raise ClaudeHarnessError(
-            "Claude Code 本机推理网关不可用，无法连接本机 Antigravity (agy) 的 Gemini；"
+            "Claude Code 本机推理网关不可用，无法连接本机 Antigravity (agy) 模型；"
             "请检查网关模块与 agy 登录状态后重试。"
         ) from None
     if probe is None:
@@ -1245,7 +1250,7 @@ async def stream_claude_harness(
         raise
     except Exception:
         raise ClaudeHarnessError(
-            "Claude Code 本机推理网关（本机 Antigravity agy Gemini）调用失败，"
+            "Claude Code 本机推理网关（本机 Antigravity agy 模型）调用失败，"
             "请检查本机 agy 登录状态后重试。"
         ) from None
     for item in parser.finish():

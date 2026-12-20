@@ -27,6 +27,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await checks.check_runtime(force=True))["verified"])
             self.assertIsNone(checks._verified)
 
+    async def test_probe_uses_synthetic_predict_round_trip(self):
+        async def fake_stream(prompt, *, probe=None, **kwargs):
+            self.assertIsNotNone(probe)
+            nonce, predict = probe
+            first = await predict("claude-opus-5-5-high", prompt)
+            self.assertEqual(first["tool"], "mcp__tvdot__indicators")
+            second = await predict("claude-opus-5-5-high", f"{prompt}\n{nonce}")
+            self.assertEqual(second["tool"], "")
+            yield ("delta", second["text"])
+
+        with patch("tvdot.claude_harness.stream_claude_harness", fake_stream):
+            await checks._probe()
+
     def test_research_context_is_opt_in_and_bounded(self):
         self.assertEqual(ResearchContext().instructions(), "")
         context = ResearchContext(mode="risk", preferences="只看周线")

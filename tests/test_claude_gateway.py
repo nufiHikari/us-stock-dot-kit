@@ -75,6 +75,11 @@ def _sse_events(raw):
 
 
 class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def test_harness_gateway_and_gemini_gateway_alias(self):
+        self.assertIs(claude_gateway.gemini_gateway, claude_gateway.harness_gateway)
+        self.assertIn("harness_gateway", claude_gateway.__all__)
+        self.assertIn("gemini_gateway", claude_gateway.__all__)
+
     async def test_env_is_loopback_only_with_rotating_token_and_cleans_up(self):
         tokens, ports = [], []
         async with claude_gateway.gemini_gateway("gemini-test", infer=_unused_infer) as env:
@@ -416,6 +421,33 @@ class InferenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text, "先查新闻")
             self.assertEqual(events[-2][1]["delta"]["stop_reason"], "tool_use")
 
+    async def test_missing_body_model_falls_back_to_gateway_model(self):
+        calls = []
+
+        async def fake(model, prompt):
+            calls.append(model)
+            return {"text": "收到", "tool": "", "arguments": "{}"}
+
+        async with claude_gateway.harness_gateway("claude-opus-5-5-high", infer=fake) as env:
+            token = env["ANTHROPIC_AUTH_TOKEN"]
+            body_no_model = {"max_tokens": 64, "messages": [{"role": "user", "content": "NVDA"}]}
+            status, _, raw = await _call(env, "/v1/messages", body_no_model, token=token)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["model"], "claude-opus-5-5-high")
+
+            body_blank_stream = {
+                "model": "   ",
+                "max_tokens": 64,
+                "stream": True,
+                "messages": [{"role": "user", "content": "NVDA"}],
+            }
+            status, _, raw = await _call(env, "/v1/messages", body_blank_stream, token=token)
+            self.assertEqual(status, 200)
+            events = _sse_events(raw)
+            self.assertEqual(events[0][1]["message"]["model"], "claude-opus-5-5-high")
+
+        self.assertEqual(calls, ["claude-opus-5-5-high", "claude-opus-5-5-high"])
+
     async def test_count_tokens_never_calls_inference(self):
         calls = []
 
@@ -442,28 +474,49 @@ class InferenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DefaultInferenceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_default_callback_uses_gemini_inference_lazily(self):
+    async def test_default_callback_prefers_infer_antigravity_and_falls_back_to_infer_gemini(self):
         calls = []
         module = types.ModuleType("tvdot.gemini_inference")
 
-        async def fake_infer(model, prompt):
-            calls.append((model, prompt))
-            return {"text": "默认回调", "tool": "", "arguments": "{}"}
+        async def fake_antigravity(model, prompt):
+            calls.append(("antigravity", model, prompt))
+            return {"text": "新主名回调", "tool": "", "arguments": "{}"}
 
-        module.infer_gemini = fake_infer
+        async def fake_legacy(model, prompt):
+            calls.append(("legacy", model, prompt))
+            return {"text": "旧别名回调", "tool": "", "arguments": "{}"}
+
+        module.infer_antigravity = fake_antigravity
+        module.infer_gemini = fake_legacy
         with patch.dict(sys.modules, {"tvdot.gemini_inference": module}):
+            async with claude_gateway.harness_gateway("claude-sonnet-5-5-medium") as env:
+                status, _, raw = await _call(
+                    env, "/v1/messages", _body(), token=env["ANTHROPIC_AUTH_TOKEN"]
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw)["content"][0]["text"], "新主名回调")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "antigravity")
+        self.assertEqual(calls[0][1], "claude-sonnet-5-5-medium")
+        self.assertIn("NVDA 怎么样？", calls[0][2])
+
+        # Fallback when only legacy infer_gemini is provided on the module.
+        calls.clear()
+        legacy_module = types.ModuleType("tvdot.gemini_inference")
+        legacy_module.infer_gemini = fake_legacy
+        with patch.dict(sys.modules, {"tvdot.gemini_inference": legacy_module}):
             async with claude_gateway.gemini_gateway("gemini-default") as env:
                 status, _, raw = await _call(
                     env, "/v1/messages", _body(), token=env["ANTHROPIC_AUTH_TOKEN"]
                 )
                 self.assertEqual(status, 200)
-                self.assertEqual(json.loads(raw)["content"][0]["text"], "默认回调")
+                self.assertEqual(json.loads(raw)["content"][0]["text"], "旧别名回调")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], "gemini-default")
-        self.assertIn("NVDA 怎么样？", calls[0][1])
+        self.assertEqual(calls[0][0], "legacy")
+        self.assertEqual(calls[0][1], "gemini-default")
 
         with patch.dict(sys.modules, {"tvdot.gemini_inference": None}):
-            async with claude_gateway.gemini_gateway("gemini-default") as env:
+            async with claude_gateway.harness_gateway("gemini-default") as env:
                 status, _, raw = await _call(
                     env, "/v1/messages", _body(), token=env["ANTHROPIC_AUTH_TOKEN"]
                 )

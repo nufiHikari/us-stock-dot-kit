@@ -6,7 +6,8 @@
   const LOCAL_AGENT_NAMES = { antigravity: "Antigravity (agy)", codex: "Codex (codex)" };
   const CLAUDE_HARNESS_PROVIDER = "claude-code";
   const HARNESS_DEFAULT_MODEL = "gemini-4-neon-high";
-  const HARNESS_MODEL_RE = /^gemini-[a-z0-9][a-z0-9._-]{0,47}$/;
+  const HARNESS_MODEL_MAX_LEN = 64;
+  const HARNESS_MODEL_RE = /^[a-z][a-z0-9]*(?:\.[a-z0-9]+)*-[a-z0-9]+(?:[._-][a-z0-9]+)*$/;
   const HTTP_MODEL_PLACEHOLDER = "gpt-4o-mini / deepseek-chat / gemini-2.5-flash";
   const EFFORT_OPTIONS = [
     ["low", "低 (low)"],
@@ -3203,7 +3204,7 @@
     return {
       antigravity: "Antigravity",
       codex: "Codex",
-      "claude-code": "Claude Code + agy Gemini",
+      "claude-code": "Claude Code + agy",
       openai: "OpenAI",
       gemini: "Gemini",
       anthropic: "Claude",
@@ -3211,7 +3212,7 @@
   }
 
   function isSafeHarnessModel(id) {
-    return typeof id === "string" && HARNESS_MODEL_RE.test(id.trim());
+    return typeof id === "string" && id.length <= HARNESS_MODEL_MAX_LEN && HARNESS_MODEL_RE.test(id);
   }
 
   function selectedHarnessModel() {
@@ -3266,7 +3267,7 @@
     } catch (err) {
       state.chatHarnessModels = [];
       state.chatHarnessModelsLoaded = false;
-      state.chatHarnessModelsError = err?.message || "加载 Gemini 模型列表失败";
+      state.chatHarnessModelsError = err?.message || "加载 agy 模型列表失败";
     } finally {
       state.chatHarnessModelsLoading = false;
       if (els.chatHarnessModel) els.chatHarnessModel.disabled = state.streaming;
@@ -3340,7 +3341,7 @@
       if (!res.ok) throw new Error();
       runtimeStatus.textContent = `${result.version} · ${result.verified ? "通过" : "未通过"}`;
       runtimeDetail.textContent = result.verified
-        ? "已验证隔离会话、只读工具列表和模拟行情调用。未测试 Gemini 登录。"
+        ? "已验证隔离会话、只读工具列表和模拟行情调用。未测试 agy 登录。"
         : "兼容性检查失败，已阻止本模式发送。请检查 CLI 版本和 MCP 依赖。";
     } catch (_) {
       runtimeStatus.textContent = "无法检查，请确认已安装 claude、agy 和 mcp。";
@@ -3401,13 +3402,13 @@
         const available = Boolean(cfg.claude_harness?.available);
         const model = selectedHarnessModel();
         const modelNote = state.chatHarnessModelsError
-          ? ` Gemini 模型列表读取失败：${state.chatHarnessModelsError}（仍使用默认 ${HARNESS_DEFAULT_MODEL}）`
+          ? ` agy 模型列表读取失败：${state.chatHarnessModelsError}（仍使用默认 ${HARNESS_DEFAULT_MODEL}）`
           : "";
         if (available) {
-          text = "原生工具 · 本机 Gemini (agy) · 登录未验证";
+          text = "原生工具 · 本机 agy 模型 · 登录未验证";
           tone = "unverified";
           title =
-            `Claude Code 仅作为工具循环 harness，真实推理由本机 Antigravity (agy) 登录的 Gemini（${model}）完成。` +
+            `Claude Code 仅作为工具循环 harness，真实推理由本机 Antigravity (agy) 模型（${model}）完成，不直连 Anthropic API 或 Claude OAuth。` +
             "不做原预计算或关键词流程；检测到 claude + agy + MCP 运行环境不等于已登录，" +
             `请在终端运行 agy 登录；仅本次请求覆盖，不修改全局配置。${modelNote}`;
         } else {
@@ -3415,7 +3416,7 @@
           tone = "error";
           title =
             "Claude Code harness 不可用：需安装 claude、agy 与 mcp>=1.6,<2，并在本机终端运行 agy 登录" +
-            "（真实推理由本机 Antigravity agy 的 Gemini 提供）。失败不回退 Claude 模型或规则引擎。" +
+            "（真实推理由本机 Antigravity agy 模型提供，不直连 Anthropic API/OAuth）。失败不回退直连 Claude OAuth 或规则引擎。" +
             modelNote;
         }
       } else {

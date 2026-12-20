@@ -149,7 +149,8 @@ def parse_antigravity_models_output(output: str) -> list[dict]:
     return models
 
 
-async def discover_antigravity_models(binary: str, *, timeout: float = 15.0) -> tuple[list[dict], str]:
+async def discover_antigravity_models(binary: str, *, timeout: float = 30.0) -> tuple[list[dict], str]:
+    # agy models startup and network fetch may exceed 10 seconds.
     if not binary:
         return [], "未检测到本机 agy CLI"
 

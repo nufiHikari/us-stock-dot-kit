@@ -1,7 +1,7 @@
-"""Local loopback Anthropic Messages gateway backed by Gemini inference.
+"""Local loopback Anthropic Messages gateway backed by Antigravity (agy) inference.
 
 Claude Code owns the tool loop; this gateway turns Anthropic requests into JSON
-prompts for ``tvdot.gemini_inference.infer_gemini`` and maps the reply back to
+prompts for ``tvdot.gemini_inference.infer_antigravity`` and maps the reply back to
 one message or tool_use block. No tool execution, external APIs, logging, or retries.
 """
 
@@ -13,9 +13,10 @@ import json
 import secrets
 from contextlib import asynccontextmanager, suppress
 from http import HTTPStatus
+import importlib
 from urllib.parse import urlsplit
 
-__all__ = ["gemini_gateway"]
+__all__ = ["harness_gateway", "gemini_gateway"]
 
 def _schema(extra: dict) -> dict:
     props = {"symbol": {"type": "string", "description": "美股代码，如 NVDA、BRK.B"}, **extra}
@@ -142,10 +143,14 @@ def _parse_result(result: object) -> tuple[str, str, dict | None, str]:
 async def _infer(model: str, prompt: str, infer) -> object:
     if infer is None:
         try:
-            from tvdot.gemini_inference import infer_gemini
+            inference_module = importlib.import_module("tvdot.gemini_inference")
         except ImportError:
             _fail(503, "api_error", "推理服务暂不可用。")
-        infer = infer_gemini
+        infer = getattr(inference_module, "infer_antigravity", None) or getattr(
+            inference_module, "infer_gemini", None
+        )
+        if not callable(infer):
+            _fail(503, "api_error", "推理服务暂不可用。")
     try:
         async with asyncio.timeout(_INFER_TIMEOUT):
             return await infer(model, prompt)
@@ -307,7 +312,7 @@ class _Gateway:
             text, tool_name, tool_input, args_json = _parse_result(result)
             input_tokens, output_tokens = _tokens(prompt), _tokens(text + args_json)
             model = body.get("model")
-            model_name = model.strip()[:128] if isinstance(model, str) and model.strip() else "gemini"
+            model_name = model.strip()[:128] if isinstance(model, str) and model.strip() else self.model
             if body.get("stream") is True:
                 tool = {"id": f"toolu_{secrets.token_hex(12)}", "name": tool_name, "json": args_json} if tool_name else None
                 await _write_sse(writer, f"msg_{secrets.token_hex(12)}", model_name, text, tool, input_tokens, output_tokens)
@@ -341,11 +346,11 @@ class _Gateway:
             await asyncio.wait_for(server.wait_closed(), 2.0)
 
 @asynccontextmanager
-async def gemini_gateway(model: str, *, infer=None):
+async def harness_gateway(model: str, *, infer=None):
     """Run a private 127.0.0.1 gateway; yield Claude Code env vars.
 
     Optional async callback ``infer(model, prompt)`` defaults to
-    ``tvdot.gemini_inference.infer_gemini`` (imported lazily on first request).
+    ``tvdot.gemini_inference.infer_antigravity`` (imported lazily on first request).
     """
     if not isinstance(model, str) or not model.strip() or len(model) > 200 or any(ord(c) < 32 for c in model):
         raise ValueError("model 必须是非空模型名字符串。")
@@ -362,3 +367,6 @@ async def gemini_gateway(model: str, *, infer=None):
         }
     finally:
         await gateway.close(server)
+
+
+gemini_gateway = harness_gateway
