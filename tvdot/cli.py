@@ -469,6 +469,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
+    import os
     import threading
     import time
     import webbrowser
@@ -482,7 +483,21 @@ def _cmd_web(args: argparse.Namespace) -> int:
             webbrowser.open(url)
         threading.Thread(target=_open_browser, daemon=True).start()
 
-    uvicorn.run("tvdot.web_server:app", host=args.host, port=args.port, reload=False)
+    if args.host not in {"127.0.0.1", "localhost", "::1"} or not args.port:
+        uvicorn.run("tvdot.web_server:app", host=args.host, port=args.port, reload=False)
+        return 0
+
+    from tvdot.web_server import app
+
+    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, proxy_headers=False))
+    app.state.local_server = server
+    server.run()
+    if getattr(app.state, "restart_requested", False):
+        # Start a fresh interpreter after lifespan cleanup and socket closure.
+        os.execv(sys.executable, [
+            sys.executable, "-m", "tvdot.cli", "web",
+            "--host", args.host, "--port", str(args.port),
+        ])
     return 0
 
 

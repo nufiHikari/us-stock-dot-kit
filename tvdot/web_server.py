@@ -17,6 +17,7 @@ import tempfile
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
+import uuid
 from typing import Any
 
 from dotenv import load_dotenv
@@ -523,9 +524,12 @@ def _build_chart_payload(
     interval: str,
     prepost: bool = False,
     source: str | None = None,
+    include_fundamentals: bool = True,
+    timings: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     sym = symbol.strip().upper()
     clean_interval = interval.strip().lower()
+    started = time.perf_counter()
     df, meta = fetch_ohlcv_with_meta(
         sym,
         period=period,
@@ -536,9 +540,15 @@ def _build_chart_payload(
     if df.empty:
         raise ValueError(f"未能获取 {sym} 的行情数据（请检查股票代码或网络）。")
 
+    fetched = time.perf_counter()
     ind = compute_indicators(df)
     summary = compute_signal_summary(df, sym)
-    fundamentals = get_fundamentals(sym)
+    calculated = time.perf_counter()
+    fundamentals = get_fundamentals(sym) if include_fundamentals else {}
+    if timings is not None:
+        timings["market"] = fetched - started
+        timings["indicators"] = calculated - fetched
+        timings["fundamentals"] = time.perf_counter() - calculated
 
     is_intraday = clean_interval in INTRADAY_INTERVALS
     dt_fmt = "%Y-%m-%d %H:%M" if is_intraday else "%Y-%m-%d"
@@ -765,8 +775,38 @@ def serve_index():
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok", "version": __version__}
+def health(request: Request):
+    return {"status": "ok", "version": __version__, "instance": _INSTANCE,
+            "can_restart": _local_server(request) is not None}
+
+
+_INSTANCE = uuid.uuid4().hex
+
+
+def _local_server(request: Request):
+    server = getattr(request.app.state, "local_server", None)
+    if not server or not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+        return None
+    port = server.config.port
+    suffix = "" if port == 80 else f":{port}"
+    if request.headers.get("host") not in {name + suffix for name in ("localhost", "127.0.0.1", "[::1]")}:
+        return None
+    return server
+
+
+@app.post("/api/restart", status_code=202)
+async def restart_web(request: Request):
+    server = _local_server(request)
+    if (not server or request.headers.get("origin") != f"http://{request.headers.get('host')}"
+            or request.headers.get("x-restart-instance") != _INSTANCE):
+        raise HTTPException(403, "仅允许从本机当前页面重启服务")
+    if server.should_exit:
+        raise HTTPException(409, "服务正在停止")
+    request.app.state.restart_requested = True
+    # Other tabs may still have long-lived chart streams open.
+    server.config.timeout_graceful_shutdown = 10
+    server.should_exit = True
+    return {"status": "restarting"}
 
 
 @app.get("/api/chart-data")
@@ -776,10 +816,21 @@ async def api_chart_data(
     interval: str = Query("1d"),
     prepost: bool = Query(False),
     source: str | None = Query(None),
+    include_fundamentals: bool = True,
 ):
     try:
-        payload = await asyncio.to_thread(_build_chart_payload, symbol, period, interval, prepost, source)
-        return JSONResponse(content=payload)
+        started = time.perf_counter()
+        timings = {}
+        payload = await asyncio.to_thread(
+            _build_chart_payload, symbol, period, interval, prepost, source,
+            include_fundamentals, timings,
+        )
+        response = JSONResponse(content=payload)
+        timings["total"] = time.perf_counter() - started
+        response.headers["Server-Timing"] = ", ".join(
+            f"{name};dur={duration * 1000:.1f}" for name, duration in timings.items()
+        )
+        return response
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:

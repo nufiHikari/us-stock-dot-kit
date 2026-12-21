@@ -211,7 +211,7 @@ def _fetch_alpaca_ohlcv(
 
     raw_bars: list[dict[str, Any]] = []
     max_pages = 3
-    with httpx.Client(timeout=20.0) as client:
+    with httpx.Client(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
         for _ in range(max_pages):
             resp = client.get(ALPACA_BARS_URL, headers=headers, params=params)
             if resp.status_code in (401, 403):
@@ -356,6 +356,7 @@ def _fetch_yfinance_ohlcv(
         progress=False,
         auto_adjust=True,
         threads=False,
+        timeout=8,
     )
     df = _normalize_ohlcv(raw, clean_symbol)
     if resample_rule and not df.empty:

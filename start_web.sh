@@ -16,6 +16,9 @@ if [[ -x ".venv/bin/tvdot" ]]; then
   exec .venv/bin/tvdot web --host "${HOST}" --port "${PORT}" "$@"
 elif command -v uv >/dev/null 2>&1; then
   exec uv run tvdot web --host "${HOST}" --port "${PORT}" "$@"
+elif [[ -x ".venv/bin/python" ]]; then
+  # Installing requirements.txt provides dependencies but no tvdot executable.
+  exec .venv/bin/python -m tvdot.cli web --host "${HOST}" --port "${PORT}" "$@"
 else
   exec python3 -m tvdot.cli web --host "${HOST}" --port "${PORT}" "$@"
 fi

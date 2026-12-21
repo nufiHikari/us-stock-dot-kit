@@ -617,6 +617,31 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(asset.headers["cache-control"], "no-cache")
         self.assertNotIn("cache-control", self.client.get("/api/health").headers)
 
+    def test_restart_requires_local_current_page(self):
+        server = types.SimpleNamespace(config=types.SimpleNamespace(port=7860), should_exit=False)
+        state = types.SimpleNamespace(local_server=server)
+        scope = {
+            "type": "http", "app": types.SimpleNamespace(state=state),
+            "client": ("127.0.0.1", 1234),
+            "headers": [(b"host", b"localhost:7860"), (b"origin", b"http://localhost:7860")],
+        }
+        request = web_server.Request(scope)
+        instance = web_server.health(request)["instance"]
+        self.assertTrue(web_server.health(request)["can_restart"])
+        with self.assertRaises(HTTPException):
+            asyncio.run(web_server.restart_web(request))
+        scope["headers"].append((b"x-restart-instance", instance.encode()))
+        for overrides in (
+            {"client": ("192.0.2.1", 1234)},
+            {"headers": [scope["headers"][0], (b"origin", b"https://example.org"), scope["headers"][2]]},
+        ):
+            with self.assertRaises(HTTPException):
+                asyncio.run(web_server.restart_web(web_server.Request(scope | overrides)))
+        self.assertFalse(server.should_exit)
+        asyncio.run(web_server.restart_web(web_server.Request(scope)))
+        self.assertTrue(server.should_exit)
+        self.assertTrue(state.restart_requested)
+
     def test_get_post_switch_local_providers_and_clear(self):
         initial = self.client.get("/api/llm/config").json()
         self.assertFalse(initial["ready"])

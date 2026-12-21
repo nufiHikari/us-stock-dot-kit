@@ -171,6 +171,10 @@
     chatHarnessModelWrap: document.getElementById("chat-harness-model-wrap"),
     chatHarnessModel: document.getElementById("chat-harness-model"),
     chatProviderStatus: document.getElementById("chat-provider-status"),
+    sidebar: document.querySelector(".right-sidebar"),
+    workspace: document.querySelector(".workspace"),
+    sidebarPopoutBtn: document.getElementById("sidebar-popout-btn"),
+    researchMode: document.getElementById("research-mode"),
     settingsModal: document.getElementById("settings-modal"),
     modalCloseBtn: document.getElementById("modal-close-btn"),
     llmConfigForm: document.getElementById("llm-config-form"),
@@ -389,9 +393,76 @@
     setTimeout(relayoutCharts, 60);
   }
 
+  let sidebarPopout = null;
+
   function switchSidebarTab(name) {
-    document.querySelectorAll(".sb-tab").forEach((b) => b.classList.toggle("active", b.dataset.sb === name));
-    document.querySelectorAll(".sb-panel").forEach((p) => p.classList.toggle("active", p.id === `sb-${name}`));
+    const sidebar = els.sidebar;
+    if (!sidebar) return;
+    sidebar.querySelectorAll(".sb-tab").forEach((b) => b.classList.toggle("active", b.dataset.sb === name));
+    // Panels keep their static sb-* ids, so this works in the main or pop-out window.
+    sidebar.querySelectorAll(".sb-panel").forEach((p) => p.classList.toggle("active", p.id === `sb-${name}`));
+  }
+
+  function mountSidebar(parent) {
+    const scrolled = [...els.sidebar.querySelectorAll(".sb-panel, .chat-messages")]
+      .map((el) => [el, el.scrollTop]);
+    parent.appendChild(els.sidebar);
+    const restore = () => scrolled.forEach(([el, top]) => { el.scrollTop = top; });
+    restore();
+    return restore;
+  }
+
+  function setSidebarPopoutButton(popped) {
+    const btn = els.sidebarPopoutBtn;
+    if (!btn) return;
+    btn.textContent = popped ? "⤡ 停靠" : "⤢ 弹出";
+    btn.title = popped ? "停靠回主窗口" : "弹出为独立窗口";
+  }
+
+  function popOutSidebar() {
+    if (sidebarPopout || !els.sidebar || !els.workspace) return;
+    const win = window.open("", "_blank", "width=430,height=920");
+    if (!win) {
+      if (els.sidebarPopoutBtn) els.sidebarPopoutBtn.title = "浏览器阻止了弹出窗口，请允许后重试";
+      return;
+    }
+    const doc = win.document;
+    const meta = doc.createElement("meta");
+    meta.setAttribute("charset", "UTF-8");
+    doc.head.appendChild(meta);
+    doc.title = "QuantDesk · HUD / Copilot";
+    const copies = [];
+    document.querySelectorAll('link[rel="stylesheet"]').forEach((link) => {
+      const copy = doc.createElement("link");
+      copy.rel = "stylesheet";
+      copy.href = link.href;
+      doc.head.appendChild(copy);
+      copies.push(copy);
+    });
+    doc.body.className = "sidebar-popout";
+    const restoreScroll = mountSidebar(doc.body);
+    // Stylesheets load async in the new window; re-apply scroll once layout is styled.
+    copies.forEach((copy) => copy.addEventListener("load", () => {
+      if (els.sidebar.ownerDocument === doc) restoreScroll();
+    }));
+    els.workspace.classList.add("sidebar-popped");
+    sidebarPopout = { win };
+    setSidebarPopoutButton(true);
+    win.addEventListener("pagehide", () => {
+      if (sidebarPopout?.win === win) dockSidebar();
+    }, { once: true });
+    relayoutCharts();
+  }
+
+  function dockSidebar() {
+    if (!sidebarPopout) return;
+    const { win } = sidebarPopout;
+    sidebarPopout = null;
+    els.workspace.classList.remove("sidebar-popped");
+    if (els.sidebar.ownerDocument !== document) mountSidebar(els.workspace);
+    if (win && !win.closed) win.close();
+    setSidebarPopoutButton(false);
+    relayoutCharts();
   }
 
   function scheduleOverlayDraw() {
@@ -1564,18 +1635,64 @@
     }
   }
 
+  const chartSnapshots = new Map();
+  let activeRefresh;
+
+  async function requestPanel(url, signal, timeout) {
+    const started = performance.now();
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    signal.addEventListener("abort", cancel);
+    const timer = setTimeout(cancel, timeout);
+    try {
+      const res = await fetch(url, { signal: controller.signal });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      return data;
+    } catch (err) {
+      if (controller.signal.aborted) throw new Error("请求超时");
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      console.debug(url.split("?")[0], Math.round(performance.now() - started), "ms");
+    }
+  }
+
+  function showChart(chartData) {
+    const started = performance.now();
+    state.chartPayload = chartData;
+    applyDataSourceBadge(chartData);
+    const sum = chartData.summary || {};
+    const sc = Number(sum.score || 0);
+    els.liveTickPrice.textContent = `${sum.close ?? "--"} (${sum.change_pct >= 0 ? "+" : ""}${sum.change_pct ?? 0}%)`;
+    els.hudScorePill.textContent = `评分 ${sc >= 0 ? "+" : ""}${sc} · ${sum.trend || ""}`;
+    els.hudScorePill.className = `hud-score-pill ${sc >= 15 ? "bull" : sc <= -15 ? "bear" : ""}`;
+    els.hudAtrPill.textContent = `ATR ${sum.atr14 ?? "-"}`;
+    renderCharts();
+    renderDecisionTrack(chartData.events || []);
+    renderMatrixTable(chartData.matrix);
+    console.debug("图表渲染", Math.round(performance.now() - started), "ms");
+  }
+
   async function refreshAll() {
+    activeRefresh?.abort();
+    activeRefresh = new AbortController();
+    const { signal } = activeRefresh;
     const sym = state.symbol;
     closeKlineStream();
     els.symbolInput.value = sym;
     els.quickTickerSelect.value = [...els.quickTickerSelect.options].some((o) => o.value === sym) ? sym : "NVDA";
     els.btSymbol.value = sym;
     document.querySelectorAll("#interval-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.interval === state.interval));
+    els.chartLoading.textContent = `正在加载 ${sym} · ${state.interval}…`;
     els.chartLoading.classList.remove("hidden");
 
+    let preview = false;
     try {
       const qs = new URLSearchParams({
         symbol: sym,
+        include_fundamentals: "false",
         period: state.period,
         interval: state.interval,
         prepost: state.prepost ? "true" : "false",
@@ -1585,28 +1702,42 @@
         interval: state.interval,
         prepost: state.prepost ? "true" : "false",
       });
-      const [chartRes, briefRes] = await Promise.all([
-        fetch(`/api/chart-data?${qs.toString()}`),
-        fetch(`/api/terminal-brief?${briefQs.toString()}`),
-      ]);
-      if (!chartRes.ok) {
-        const err = await chartRes.json().catch(() => ({}));
-        throw new Error(err.detail || `HTTP ${chartRes.status}`);
+      state.briefPayload = null;
+      state.miniCharts.forEach((chart) => chart.remove());
+      state.miniCharts = [];
+      els.briefSymTitle.textContent = `${sym} · ${state.interval.toUpperCase()}`;
+      els.briefBiasPill.className = "bias-pill neutral";
+      els.briefBiasPill.textContent = els.planStatusTag.textContent = "研判中";
+      els.briefTime.textContent = els.briefNarrative.textContent = "";
+      els.planGrid.textContent = els.levelsStrip.textContent = els.factorAgentsWrap.textContent = "";
+      els.miniMacroTitle.textContent = els.miniMicroTitle.textContent = "";
+      els.miniMacroPill.textContent = els.miniMicroPill.textContent = "--";
+      requestPanel(`/api/terminal-brief?${briefQs}`, signal, 45000)
+        .then((brief) => {
+          if (!signal.aborted) renderTerminalBrief(brief);
+        })
+        .catch((err) => {
+          if (signal.aborted) return;
+          els.briefBiasPill.textContent = els.planStatusTag.textContent = "研判不可用";
+          els.briefNarrative.textContent = err.message;
+        });
+
+      const key = qs.toString();
+      const cached = chartSnapshots.get(key);
+      if (cached && Date.now() - cached.at < 60000) {
+        showChart(cached.data);
+        preview = true;
+        els.datasourceBtn.textContent += " · 缓存更新中";
+        els.chartLoading.classList.add("hidden");
       }
-      const chartData = await chartRes.json();
-      state.chartPayload = chartData;
-      applyDataSourceBadge(chartData);
-
-      const sum = chartData.summary || {};
-      const sc = Number(sum.score || 0);
-      els.liveTickPrice.textContent = `${sum.close ?? "--"} (${sum.change_pct >= 0 ? "+" : ""}${sum.change_pct ?? 0}%)`;
-      els.hudScorePill.textContent = `评分 ${sc >= 0 ? "+" : ""}${sc} · ${sum.trend || ""}`;
-      els.hudScorePill.className = `hud-score-pill ${sc >= 15 ? "bull" : sc <= -15 ? "bear" : ""}`;
-      els.hudAtrPill.textContent = `ATR ${sum.atr14 ?? "-"}`;
-
-      renderCharts();
-      renderDecisionTrack(chartData.events || []);
-      renderMatrixTable(chartData.matrix);
+      const chartData = await requestPanel(`/api/chart-data?${key}`, signal, 20000);
+      if (signal.aborted) return;
+      showChart(chartData);
+      els.chartLoading.classList.add("hidden");
+      // The live stream mutates candles and volumes in place.
+      chartSnapshots.delete(key);
+      chartSnapshots.set(key, { at: Date.now(), data: JSON.parse(JSON.stringify(chartData)) });
+      if (chartSnapshots.size > 8) chartSnapshots.delete(chartSnapshots.keys().next().value);
       if (
         chartData.source_used === "moomoo" &&
         chartData.realtime_capable &&
@@ -1616,14 +1747,11 @@
         connectKlineStream(sym, state.interval, state.prepost);
       }
 
-      if (briefRes.ok) {
-        const briefData = await briefRes.json();
-        renderTerminalBrief(briefData);
-      }
     } catch (err) {
+      if (signal.aborted) return;
+      if (preview) els.datasourceBtn.textContent = "缓存 · 更新失败";
+      else els.chartLoading.textContent = `${sym} · ${state.interval} 加载失败：${err.message}`;
       els.hudOhlcv.textContent = `加载失败: ${err.message}`;
-    } finally {
-      els.chartLoading.classList.add("hidden");
     }
     loadNewsBundle(sym);
   }
@@ -2178,12 +2306,17 @@
     renderWatchlistScheduler(snapshot?.scheduler);
   }
 
+  let watchlistRequest;
   async function loadWatchlist() {
+    watchlistRequest?.abort();
+    watchlistRequest = new AbortController();
+    const { signal } = watchlistRequest;
     try {
-      const res = await fetch("/api/watchlist");
-      if (!res.ok) return;
-      renderWatchlist(await res.json());
-    } catch (_) {}
+      const snapshot = await requestPanel("/api/watchlist", signal, 15000);
+      if (!signal.aborted) renderWatchlist(snapshot);
+    } catch (err) {
+      if (!signal.aborted) console.warn("自选股刷新失败", err);
+    }
   }
 
   function clearWlSyncPolling() {
@@ -3602,7 +3735,7 @@
     if (providerOverride === CLAUDE_HARNESS_PROVIDER) payload.harness_model = harnessModel;
     if (providerOverride === "claude-code") {
       payload.research = {
-        mode: document.getElementById("research-mode").value,
+        mode: els.researchMode?.value || "",
         preferences: memory.value.trim(),
       };
     }
@@ -3737,9 +3870,13 @@
     setTimeout(relayoutCharts, 200);
   });
 
-  document.querySelectorAll(".sb-tab").forEach((btn) =>
+  els.sidebar?.querySelectorAll(".sb-tab").forEach((btn) =>
     btn.addEventListener("click", () => switchSidebarTab(btn.dataset.sb))
   );
+  els.sidebarPopoutBtn?.addEventListener("click", () => {
+    if (sidebarPopout) dockSidebar();
+    else popOutSidebar();
+  });
 
   els.upgradeAiBtn.addEventListener("click", () => {
     switchSidebarTab("chat");
@@ -4011,6 +4148,46 @@
     btn.addEventListener("click", () => openModal(btn.dataset.modalTab))
   );
   els.settingsBtn.addEventListener("click", () => openModal("llm"));
+
+  const restartBtn = document.getElementById("restart-btn");
+  async function checkService() {
+    const res = await fetch("/api/health", { cache: "no-store", signal: AbortSignal.timeout(3000) });
+    if (!res.ok) throw new Error("无法读取服务状态");
+    return res.json();
+  }
+
+  checkService().then(({ can_restart, instance }) => {
+    if (!can_restart) return;
+    restartBtn.hidden = false;
+    restartBtn.addEventListener("click", async () => {
+      if (!confirm("重启本地服务？运行中的任务可能中断，页面将自动刷新，未保存的修改会丢失。")) return;
+      restartBtn.disabled = true;
+      restartBtn.textContent = "重启中…";
+      try {
+        const res = await fetch("/api/restart", {
+          method: "POST",
+          headers: { "X-Restart-Instance": instance },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) throw new Error("重启请求未获接受，请刷新页面后重试。");
+        closeKlineStream();
+        const deadline = Date.now() + 60000;
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          const next = await checkService().catch(() => null);
+          if (next?.instance && next.instance !== instance) {
+            window.location.reload();
+            return;
+          }
+        }
+        throw new Error("未检测到新服务。请检查终端输出，必要时运行 ./start_web.sh。");
+      } catch (err) {
+        restartBtn.disabled = false;
+        restartBtn.textContent = "重启服务";
+        alert(err.message);
+      }
+    });
+  }).catch(() => { restartBtn.hidden = true; });
   els.datasourceBtn.addEventListener("click", () => openModal("datasource"));
   els.modalCloseBtn.addEventListener("click", closeSettingsModal);
   els.settingsModal.addEventListener("click", (e) => {
@@ -4172,6 +4349,7 @@
       els.dsFeedback.textContent = "数据源配置已保存！";
       els.dsApiKey.value = "";
       els.dsApiSecret.value = "";
+      chartSnapshots.clear();
       await loadDataSourceStatus();
       refreshAll();
     } else {
@@ -4246,6 +4424,7 @@
     state.userHoveringChart = false;
   });
   window.addEventListener("beforeunload", closeKlineStream);
+  window.addEventListener("pagehide", dockSidebar);
 
   // Boot
   refreshAll();
