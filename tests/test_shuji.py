@@ -630,6 +630,27 @@ def _rag_raw(record_id=357, **overrides):
     return raw
 
 
+class DesktopProxyTests(unittest.TestCase):
+    def test_macos_leaves_network_settings_to_httpx(self):
+        with patch.object(shuji.sys, "platform", "darwin"), patch.object(shuji.subprocess, "check_output") as read:
+            self.assertIsNone(shuji._desktop_proxy())
+            read.assert_not_called()
+
+    def test_manual_https_proxy(self):
+        with patch.object(shuji.sys, "platform", "linux"), patch.object(
+            shuji, "getproxies_environment", return_value={}
+        ), patch.object(shuji.subprocess, "check_output", side_effect=["'manual'", "[]", "'127.0.0.1'", "2080"]):
+            self.assertEqual(shuji._desktop_proxy(), "http://127.0.0.1:2080")
+
+    def test_environment_takes_priority(self):
+        for proxies in ({"https": "http://localhost:8080"}, {"no": "kano520.com"}):
+            with patch.object(shuji, "getproxies_environment", return_value=proxies), patch.object(
+                shuji.subprocess, "check_output"
+            ) as read:
+                self.assertIsNone(shuji._desktop_proxy())
+                read.assert_not_called()
+
+
 class RagSearchTests(ShujiTestCase):
     def test_search_rag_request_shape_and_parse(self):
         response = _FakeRagResponse(body={"results": [_rag_raw()]})

@@ -27,8 +27,11 @@ import hashlib
 import html as html_lib
 import json
 import re
+import subprocess
+import sys
 import threading
 import time
+from urllib.request import getproxies_environment, proxy_bypass_environment
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import httpx
@@ -702,6 +705,36 @@ def coverage_note() -> str:
     return " · ".join(parts)
 
 
+def _desktop_proxy() -> str | None:
+    """HTTPX already handles environment proxies, but not GNOME's manual HTTPS proxy."""
+    if sys.platform != "linux":
+        return None
+    proxies = getproxies_environment()
+    host = httpx.URL(BASE_URL).host
+    if "https" in proxies or "all" in proxies or proxy_bypass_environment(host, proxies):
+        return None
+
+    def setting(section: str, key: str) -> str:
+        return subprocess.check_output(
+            ["gsettings", "get", "org.gnome.system.proxy" + section, key],
+            text=True, stderr=subprocess.DEVNULL, timeout=0.4,
+        ).strip().strip("'")
+
+    try:
+        if setting("", "mode") != "manual":
+            return None
+        ignored = re.findall(r"'([^']+)'", setting("", "ignore-hosts"))
+        if proxy_bypass_environment(host, {"no": ",".join(ignored)}):
+            return None
+        server = setting(".https", "host")
+        port = int(setting(".https", "port"))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    if re.fullmatch(r"[a-zA-Z0-9.-]+", server) and 0 < port <= 65535:
+        return f"http://{server}:{port}"
+    return None
+
+
 @contextmanager
 def _open_stream(api_key: str, last_event_id: int | None, *, read_timeout: float = QUIET_TIMEOUT):
     """唯一的网络入口；测试替换这里即可完全离线。"""
@@ -715,7 +748,8 @@ def _open_stream(api_key: str, last_event_id: int | None, *, read_timeout: float
         headers["Last-Event-ID"] = str(last_event_id)
     timeout = httpx.Timeout(read_timeout, connect=3.0, write=3.0, pool=3.0)
     with httpx.stream(
-        "GET", BASE_URL + STREAM_PATH, headers=headers, timeout=timeout, follow_redirects=False
+        "GET", BASE_URL + STREAM_PATH, headers=headers, timeout=timeout, follow_redirects=False,
+        proxy=_desktop_proxy(),
     ) as response:
         yield response
 
@@ -1015,8 +1049,10 @@ def _rag_payload(
 
 def _check_rag_response(response: Any) -> None:
     status = int(getattr(response, "status_code", 0) or 0)
-    if status in {401, 403}:
-        raise ShujiAuthError("薯鸡 API Key 无效、已失效或未开启 AI，请检查密钥")
+    if status == 401:
+        raise ShujiAuthError("薯鸡认证失败（401），请检查密钥，保存后再测试")
+    if status == 403:
+        raise ShujiAuthError("薯鸡拒绝访问（403），请检查账号的 RAG / AI 权限")
     if status == 429:
         raise ShujiUnavailable("薯鸡 RAG 请求被限流", retry_after=_retry_after(response))
     if status in {400, 404, 405, 422}:
@@ -1038,7 +1074,7 @@ def _post_rag(api_key: str, payload: Mapping[str, Any], *, timeout: Any = None) 
         "Content-Type": "application/json",
     }
     client_timeout = RAG_TIMEOUT if timeout is None else timeout
-    with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
+    with httpx.Client(timeout=client_timeout, follow_redirects=False, proxy=_desktop_proxy()) as client:
         response = client.post(BASE_URL + RAG_PATH, headers=headers, json=dict(payload))
     _check_rag_response(response)
     try:
@@ -1119,7 +1155,7 @@ def search_rag(
     try:
         body = _post_rag(key, payload, timeout=timeout)
     except httpx.HTTPError as exc:
-        raise ShujiUnavailable(f"连接薯鸡 RAG 失败：{type(exc).__name__}") from None
+        raise ShujiUnavailable(f"连接薯鸡 RAG 失败：{type(exc).__name__}，请检查网络与 HTTPS 代理") from None
     return _parse_rag_results(body)
 
 

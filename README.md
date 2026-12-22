@@ -159,6 +159,8 @@ Web 底部 Dock 新增「新闻资讯」Tab（新闻 / 公告 / Reddit 舆情）
 
 ### 薯鸡 Bot 中文快讯（可选）
 
+**跨设备使用**：密钥和代理配置不随 Git 同步，请在每台电脑分别设置。Ubuntu 上，薯鸡 SSE 和 RAG 优先使用 `HTTPS_PROXY` / `ALL_PROXY`，遵守 `NO_PROXY`；未指定代理时会尝试读取 GNOME 的手动 HTTPS 代理。macOS 保留 HTTPX 原有网络设置，不调用 `gsettings`。若终端启动时需要指定代理，可运行 `HTTPS_PROXY=http://127.0.0.1:端口 ./start_web.sh`（替换为本机实际端口，仅对这次启动的进程生效）。
+
 在 <https://la-1.kano520.com/api-key/> 创建密钥后写入 `.env`（或在 Web「设置 → 新闻与舆情」勾选「薯鸡 Bot 中文快讯」并填入 Key）：
 
 ```bash
